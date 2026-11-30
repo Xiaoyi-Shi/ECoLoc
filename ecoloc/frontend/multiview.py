@@ -539,7 +539,9 @@ class MultiViewController:
         self.scenes = [MultiViewPaneScene(wb, i) for i in range(MAX_PANES)]
         self._renderer_cache = {}
         self._pane_cursors = {}
+        self._pane_2d_last = {}
         self._last_preview_sync = 0.0
+        self._last_3d_cursor_sync = 0.0
         self.linked_xyz = self._initial_cursor_xyz()
         self.panes = self._initial_panes()
         self._init_state()
@@ -696,6 +698,16 @@ class MultiViewController:
             updates[f"mv_pane_cursor_{i}"] = p["cursor_text"] if p is not None else self._fmt_xyz(self.linked_xyz)
         self.state.update(updates)
 
+    def _sync_cursor_state(self):
+        by_id = {p["id"]: p for p in self.panes}
+        self.state.mv_linked_cursor_text = self._fmt_xyz(self.linked_xyz)
+        for i in range(MAX_PANES):
+            p = by_id.get(i)
+            if p is not None:
+                self.state[f"mv_pane_u_{i}"] = float(p.get("u", 0.5))
+                self.state[f"mv_pane_v_{i}"] = float(p.get("v", 0.5))
+                self.state[f"mv_pane_cursor_{i}"] = str(p.get("cursor_text") or self._fmt_xyz(self.linked_xyz))
+
     def _sync_pane_state(self):
         by_id = {p["id"]: p for p in self.panes}
         self.state.mv_panes = deepcopy(self.panes)
@@ -753,30 +765,53 @@ class MultiViewController:
         self._renderer_cache[key] = renderer
         return renderer
 
-    def _render_2d_pane(self, pane):
-        renderer = self._renderer_for_pane(pane)
-        if renderer is None:
-            return
-        xyz = self._pane_cursor(pane)
-        if xyz is None:
-            return
-        space = pane.get("space") or NATIVE_SPACE
-        query_xyz = xyz
-        if space != NATIVE_SPACE and self.wb.case.assets is not None:
-            mapped = transform_view_points(self.wb.case, [xyz], space)
-            if mapped and mapped[0] is not None:
-                query_xyz = mapped[0]
-        target_label = PLANE_MODE_TO_LABEL.get(pane["mode"], "轴向")
-        dynamic_masks = self.wb._dynamic_slice_masks(space) if space == NATIVE_SPACE else ()
-        slices = renderer.render_view(query_xyz, dynamic_masks=dynamic_masks)
-        for label, png, u, v in slices:
-            if label == target_label:
+    def _render_2d_panes(self, panes, *, force=False):
+        """Batch linked 2D panes sharing the same SliceRenderer so each changed plane is rendered at most once."""
+        groups = {}
+        dynamic_by_space = {}
+        for pane in panes:
+            renderer = self._renderer_for_pane(pane)
+            if renderer is None:
+                continue
+            xyz = self._pane_cursor(pane)
+            if xyz is None:
+                continue
+            space = pane.get("space") or NATIVE_SPACE
+            query_xyz = xyz
+            if space != NATIVE_SPACE and self.wb.case.assets is not None:
+                mapped = transform_view_points(self.wb.case, [xyz], space)
+                if mapped and mapped[0] is not None:
+                    query_xyz = mapped[0]
+            if space not in dynamic_by_space:
+                dyn = self.wb._dynamic_slice_masks(space) if space == NATIVE_SPACE else ()
+                mask_sig = tuple((lbl, id(mask), color) for lbl, mask, color in dyn)
+                dynamic_by_space[space] = (dyn, mask_sig)
+            dyn, mask_sig = dynamic_by_space[space]
+            prev = None if force else self._pane_2d_last.get(pane["id"])
+            prev_xyz = prev[2] if (prev is not None and prev[0] == id(renderer) and prev[1] == mask_sig) else None
+            # Group panes with identical renderer, query point, dynamic masks, and previous point
+            gkey = (id(renderer), space, tuple(float(c) for c in query_xyz), mask_sig, prev_xyz)
+            groups.setdefault(gkey, (renderer, query_xyz, dyn, mask_sig, prev_xyz, []))[5].append((pane, xyz))
+
+        for renderer, query_xyz, dyn, mask_sig, prev_xyz, items in groups.values():
+            slices = renderer.render_view(query_xyz, dynamic_masks=dyn, previous_point=prev_xyz)
+            by_label = {label: (png, u, v) for label, png, u, v in slices}
+            q_tuple = tuple(float(c) for c in query_xyz)
+            for pane, xyz in items:
+                target_label = PLANE_MODE_TO_LABEL.get(pane["mode"], "轴向")
+                entry = by_label.get(target_label)
+                if entry is None:
+                    continue
+                png, u, v = entry
                 if png is not None:
                     self.state[f"mv_img_{pane['id']}"] = _png_data_url(png)
                 pane["u"] = float(u)
                 pane["v"] = float(v)
                 pane["cursor_text"] = self._fmt_xyz(xyz)
-                break
+                self._pane_2d_last[pane["id"]] = (id(renderer), mask_sig, q_tuple)
+
+    def _render_2d_pane(self, pane, *, force=True):
+        self._render_2d_panes([pane], force=force)
 
     def _render_3d_pane(self, pane, *, update_view=True):
         scene = self.scenes[pane["id"]]
@@ -784,6 +819,22 @@ class MultiViewController:
         pane["cursor_text"] = self._fmt_xyz(xyz)
         scene.ensure_populated(pane, xyz)
         if update_view and scene.view is not None:
+            scene.view.update()
+
+    def _render_3d_cursor_only(self, pane, *, update_view=True):
+        """Fast path for cursor/2D-scrubbing updates: move the cursor sphere without rebuilding layers or electrode meshes."""
+        scene = self.scenes[pane["id"]]
+        if not scene.populated:
+            self._render_3d_pane(pane, update_view=update_view)
+            return
+        xyz = self._pane_cursor(pane)
+        pane["cursor_text"] = self._fmt_xyz(xyz)
+        show_cursor = bool(pane.get("show_cursor", True))
+        scene.sync_cursor(xyz, visible=show_cursor)
+        has_t1 = bool(pane.get("t1_slice_0") or pane.get("t1_slice_1") or pane.get("t1_slice_2"))
+        if has_t1:
+            scene.sync_t1_slices(pane, xyz)
+        if update_view and scene.view is not None and (show_cursor or has_t1):
             scene.view.update()
 
     def _render_pane(self, pane, *, update_view=True):
@@ -794,8 +845,13 @@ class MultiViewController:
 
     def init_multiview(self):
         self.activated = True
+        self._pane_2d_last.clear()
+        panes_2d = [p for p in self.panes if p["mode"] != "3d"]
         for pane in self.panes:
-            self._render_pane(pane, update_view=True)
+            if pane["mode"] == "3d":
+                self._render_3d_pane(pane, update_view=True)
+        if panes_2d:
+            self._render_2d_panes(panes_2d, force=True)
         self._sync_pane_state()
 
     def on_placement_updated(self, *, preview_throttle=False):
@@ -850,17 +906,21 @@ class MultiViewController:
 
         if invalidate_2d:
             self._renderer_cache.clear()
+            self._pane_2d_last.clear()
 
         if not self.activated:
             self._sync_pane_state()
             return
 
+        panes_2d = []
         for pane in self.panes:
             if pane["mode"] == "3d":
                 if self.scenes[pane["id"]].populated:
                     self._render_3d_pane(pane, update_view=True)
             elif invalidate_2d:
-                self._render_2d_pane(pane)
+                panes_2d.append(pane)
+        if panes_2d:
+            self._render_2d_panes(panes_2d, force=True)
         self._sync_pane_state()
 
     def add_pane(self, mode="3d"):
@@ -885,6 +945,7 @@ class MultiViewController:
             return
         pid = int(pane_id)
         self.panes = [p for p in self.panes if p["id"] != pid]
+        self._pane_2d_last.pop(pid, None)
         self._sync_pane_state()
         self.state.mv_status = f"已关闭窗口 #{pid + 1}。"
 
@@ -905,8 +966,13 @@ class MultiViewController:
                 self._pane_cursors[idx] = self.linked_xyz
                 self.panes.append(pane)
         self.activated = True
+        self._pane_2d_last.clear()
+        panes_2d = [p for p in self.panes if p["mode"] != "3d"]
         for pane in self.panes:
-            self._render_pane(pane, update_view=True)
+            if pane["mode"] == "3d":
+                self._render_3d_pane(pane, update_view=True)
+        if panes_2d:
+            self._render_2d_panes(panes_2d, force=True)
         self._sync_pane_state()
         self.state.mv_status = f"已切换至 {len(self.panes)} 窗口布局。"
 
@@ -918,6 +984,7 @@ class MultiViewController:
             self.state.mv_status = "当前病例缺少三维参考 MRI，无法切换为 2D 切面。"
             return
         pane["mode"] = mode
+        self._pane_2d_last.pop(pane["id"], None)
         self.activated = True
         self._render_pane(pane, update_view=True)
         self._sync_pane_state()
@@ -1020,20 +1087,42 @@ class MultiViewController:
                         if ofocal is not None and oscene.view is not None:
                             oscene.view.push_camera(center_of_rotation=ofocal)
 
-    def _propagate_cursor(self, source_pane, new_xyz):
+    def _propagate_cursor(self, source_pane, new_xyz, *, dragging=False):
         xyz = tuple(float(v) for v in new_xyz)
         self._pane_cursors[source_pane["id"]] = xyz
         if source_pane["linked"]:
             self.linked_xyz = xyz
-            for pane in self.panes:
-                if pane["linked"]:
-                    self._pane_cursors[pane["id"]] = xyz
-                    self._render_pane(pane, update_view=True)
+            targets = [p for p in self.panes if p["linked"]]
+            for pane in targets:
+                self._pane_cursors[pane["id"]] = xyz
         else:
-            self._render_pane(source_pane, update_view=True)
-        self._sync_pane_state()
+            targets = [source_pane]
 
-    def click_2d(self, pane_id, u, v):
+        panes_2d = [p for p in targets if p["mode"] != "3d"]
+        panes_3d = [p for p in targets if p["mode"] == "3d"]
+
+        if panes_2d:
+            self._render_2d_panes(panes_2d, force=False)
+
+        update_3d_view = True
+        if dragging:
+            now = time.monotonic()
+            if now - self._last_3d_cursor_sync < 0.11:
+                update_3d_view = False
+            else:
+                self._last_3d_cursor_sync = now
+        else:
+            self._last_3d_cursor_sync = time.monotonic()
+
+        for pane in panes_3d:
+            self._render_3d_cursor_only(pane, update_view=update_3d_view)
+
+        if dragging:
+            self._sync_cursor_state()
+        else:
+            self._sync_pane_state()
+
+    def click_2d(self, pane_id, u, v, dragging=False):
         pane = self._pane(pane_id)
         if pane is None or pane["mode"] == "3d":
             return
@@ -1055,13 +1144,13 @@ class MultiViewController:
             if space != NATIVE_SPACE and self.wb.case.assets is not None:
                 pane["u"] = u_clamped
                 pane["v"] = v_clamped
-                self._render_2d_pane(pane)
-                self._sync_pane_state()
+                self._render_2d_pane(pane, force=False)
+                self._sync_cursor_state() if dragging else self._sync_pane_state()
                 return
         except ValueError as exc:
             self.state.mv_status = f"切片定位失败：{exc}"
             return
-        self._propagate_cursor(pane, next_xyz)
+        self._propagate_cursor(pane, next_xyz, dragging=bool(dragging))
 
     def wheel_2d(self, pane_id, delta):
         pane = self._pane(pane_id)
@@ -1070,14 +1159,17 @@ class MultiViewController:
         renderer = self._renderer_for_pane(pane)
         if renderer is None:
             return
-        step = 1 if int(delta) > 0 else -1
+        raw = int(delta)
+        if raw == 0:
+            return
+        step = max(-10, min(10, raw))
         ortho_label, du, dv = WHEEL_STEP_ORTHO.get(pane["mode"], ("矢状", 0, -1))
         anchor = self._pane_cursor(pane)
         try:
             next_xyz = renderer.step_on_slice(ortho_label, anchor, du * step, dv * step)
         except ValueError:
             return
-        self._propagate_cursor(pane, next_xyz)
+        self._propagate_cursor(pane, next_xyz, dragging=False)
 
     def click_3d(self, pane_id, event):
         pane = self._pane(pane_id)
@@ -1112,20 +1204,27 @@ class MultiViewController:
             return
         xyz = tuple(float(v) for v in contact.xyz_mm)
         self.linked_xyz = xyz
-        for pane in self.panes:
-            if pane["linked"]:
-                self._pane_cursors[pane["id"]] = xyz
-                self._render_pane(pane, update_view=True)
+        linked = [p for p in self.panes if p["linked"]]
+        for pane in linked:
+            self._pane_cursors[pane["id"]] = xyz
+        panes_2d = [p for p in linked if p["mode"] != "3d"]
+        if panes_2d:
+            self._render_2d_panes(panes_2d, force=False)
+        for pane in linked:
+            if pane["mode"] == "3d":
+                self._render_3d_cursor_only(pane, update_view=True)
         self._sync_pane_state()
         self.state.mv_status = f"已聚焦当前触点 {contact.name}（{self._fmt_xyz(xyz)}）。"
 
     def sync_electrodes_now(self):
         self.activated = True
+        self._pane_2d_last.clear()
+        panes_2d = [p for p in self.panes if p["mode"] != "3d"]
         for pane in self.panes:
             if pane["mode"] == "3d":
                 self._render_3d_pane(pane, update_view=True)
-            else:
-                self._render_2d_pane(pane)
+        if panes_2d:
+            self._render_2d_panes(panes_2d, force=True)
         self._sync_pane_state()
         self.state.mv_status = "已同步主工作台最新电极与图层状态。"
 
@@ -1266,6 +1365,46 @@ def build_multiview_ui(wb):
             "    const v = Math.min(1, Math.max(0, (clientY - (box.rect.top + box.oy)) / box.dh));"
             "    return [u, v];"
             "  };"
+            "  let mv2DInFlight = false;"
+            "  let mv2DPending = null;"
+            "  let mvWheelInFlight = false;"
+            "  let mvWheelPending = null;"
+            "  const mvMoveLocalCrosshair = (el, u, v) => {"
+            "    const cross = el && el.querySelector ? el.querySelector('.mv-2d-crosshair') : null;"
+            "    if (!cross) return;"
+            "    cross.style.left = (u * 100) + '%';"
+            "    cross.style.top = (v * 100) + '%';"
+            "  };"
+            "  const mvFlush2D = () => {"
+            "    if (mv2DInFlight || !mv2DPending) return;"
+            "    const job = mv2DPending;"
+            "    mv2DPending = null;"
+            "    mv2DInFlight = true;"
+            "    const finish = () => { mv2DInFlight = false; if (mv2DPending) mvFlush2D(); };"
+            "    try {"
+            "      const ret = job.trigger('ecoloc_mv_click_2d', [job.paneId, job.u, job.v, job.dragging]);"
+            "      if (ret && typeof ret.then === 'function') ret.then(finish, finish);"
+            "      else setTimeout(finish, 24);"
+            "    } catch (_) { finish(); }"
+            "  };"
+            "  const mvEnqueue2D = (paneId, u, v, dragging, triggerFn) => {"
+            "    const finalDrag = mv2DPending && !mv2DPending.dragging && mv2DPending.paneId === paneId ? false : dragging;"
+            "    mv2DPending = { paneId, u, v, dragging: finalDrag, trigger: triggerFn };"
+            "    mvFlush2D();"
+            "  };"
+            "  const mvFlushWheel = () => {"
+            "    if (mvWheelInFlight || !mvWheelPending) return;"
+            "    const job = mvWheelPending;"
+            "    mvWheelPending = null;"
+            "    if (!job.delta) return;"
+            "    mvWheelInFlight = true;"
+            "    const finish = () => { mvWheelInFlight = false; if (mvWheelPending) mvFlushWheel(); };"
+            "    try {"
+            "      const ret = job.trigger('ecoloc_mv_wheel_2d', [job.paneId, job.delta]);"
+            "      if (ret && typeof ret.then === 'function') ret.then(finish, finish);"
+            "      else setTimeout(finish, 24);"
+            "    } catch (_) { finish(); }"
+            "  };"
             "  window.__ecolocMv2DPointerDown = (e, paneId, triggerFn) => {"
             "    if (!e || e.button !== 0) return;"
             "    const img = e.currentTarget && e.currentTarget.querySelector ? e.currentTarget.querySelector('.mv-2d-img') : null;"
@@ -1273,30 +1412,38 @@ def build_multiview_ui(wb):
             "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
             "    if (!uv) return;"
             "    e.preventDefault();"
+            "    mvMoveLocalCrosshair(e.currentTarget, uv[0], uv[1]);"
             "    mvDragPane = { id: paneId, el: e.currentTarget, trigger: triggerFn, last: performance.now() };"
             "    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}"
-            "    triggerFn('ecoloc_mv_click_2d', [paneId, uv[0], uv[1]]);"
+            "    mvEnqueue2D(paneId, uv[0], uv[1], true, triggerFn);"
             "  };"
             "  window.__ecolocMv2DPointerMove = (e, paneId, triggerFn) => {"
             "    if (!mvDragPane || mvDragPane.id !== paneId) return;"
-            "    const now = performance.now();"
-            "    if (now - mvDragPane.last < 48) return;"
             "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
             "    if (!uv) return;"
-            "    mvDragPane.last = now;"
-            "    triggerFn('ecoloc_mv_click_2d', [paneId, uv[0], uv[1]]);"
+            "    mvMoveLocalCrosshair(e.currentTarget, uv[0], uv[1]);"
+            "    mvEnqueue2D(paneId, uv[0], uv[1], true, triggerFn);"
             "  };"
             "  window.__ecolocMv2DPointerUp = (e, paneId, triggerFn) => {"
             "    if (!mvDragPane || mvDragPane.id !== paneId) return;"
             "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
             "    mvDragPane = null;"
-            "    if (uv) triggerFn('ecoloc_mv_click_2d', [paneId, uv[0], uv[1]]);"
+            "    if (uv) {"
+            "      mvMoveLocalCrosshair(e.currentTarget, uv[0], uv[1]);"
+            "      mv2DPending = { paneId, u: uv[0], v: uv[1], dragging: false, trigger: triggerFn };"
+            "      mvFlush2D();"
+            "    }"
             "  };"
             "  window.__ecolocMv2DWheel = (e, paneId, triggerFn) => {"
             "    if (!e) return;"
             "    e.preventDefault();"
             "    const dir = e.deltaY < 0 ? 1 : -1;"
-            "    triggerFn('ecoloc_mv_wheel_2d', [paneId, dir]);"
+            "    if (mvWheelPending && mvWheelPending.paneId === paneId) {"
+            "      mvWheelPending.delta = Math.max(-10, Math.min(10, mvWheelPending.delta + dir));"
+            "    } else {"
+            "      mvWheelPending = { paneId, delta: dir, trigger: triggerFn };"
+            "    }"
+            "    mvFlushWheel();"
             "  };"
             "})();"
         )
@@ -1566,6 +1713,7 @@ def build_multiview_ui(wb):
                                 f'@pointerdown="window.__ecolocMv2DPointerDown($event, {pid}, trigger)"',
                                 f'@pointermove="window.__ecolocMv2DPointerMove($event, {pid}, trigger)"',
                                 f'@pointerup="window.__ecolocMv2DPointerUp($event, {pid}, trigger)"',
+                                f'@pointercancel="window.__ecolocMv2DPointerUp($event, {pid}, trigger)"',
                                 f'@wheel.prevent="window.__ecolocMv2DWheel($event, {pid}, trigger)"',
                             ],
                         ):
