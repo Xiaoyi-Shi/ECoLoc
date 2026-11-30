@@ -1,0 +1,77 @@
+name: ecoloc
+
+x-task-volumes:
+  input: &case-input
+    type: bind
+    source: ${ECOLOC_TASK_INPUT:-./input}
+    target: /input
+    read_only: true
+    bind:
+      create_host_path: false
+  output: &case-output
+    type: bind
+    source: ${ECOLOC_TASK_OUTPUT:-./output}
+    target: /output
+  models: &ecoloc-models
+    type: bind
+    source: ${ECOLOC_MODELS_DIR:-./ecoloc-models}
+    target: /models
+    read_only: true
+    bind:
+      create_host_path: false
+
+services:
+  tools:
+    image: ${ECOLOC_TOOLS_IMAGE:-ecoloc-tools:latest}
+    build:
+      context: .
+      dockerfile: docker/tools/Dockerfile
+    network_mode: none
+    init: true
+    environment:
+      HOME: /output
+      TMPDIR: /output
+    volumes: [*case-input, *case-output, *ecoloc-models]
+
+  infer-gpu:
+    profiles: [gpu]
+    image: ${ECOLOC_INFER_IMAGE:-ecoloc-infer:latest}
+    build:
+      context: .
+      dockerfile: docker/infer/Dockerfile
+    network_mode: none
+    init: true
+    shm_size: 4g
+    gpus: all
+    environment:
+      HOME: /output
+      TMPDIR: /output
+    volumes: [*case-input, *case-output, *ecoloc-models]
+
+  freesurfer:
+    profiles: [freesurfer]
+    image: ${ECOLOC_FREESURFER_IMAGE:-freesurfer/freesurfer:8.2.0}
+    network_mode: none
+    init: true
+    environment:
+      FS_LICENSE: /run/secrets/freesurfer-license
+      HOME: /output
+      TMPDIR: /output
+    entrypoint: ["/bin/bash", "-c", '. "$$FREESURFER_HOME/SetUpFreeSurfer.sh" >/dev/null && exec "$$@"', "ecoloc"]
+    command: ["which", "recon-all-clinical.sh", "mri_super_synth"]
+    volumes:
+      - *case-input
+      - *case-output
+      - *ecoloc-models
+      - type: bind
+        source: ${FS_LICENSE:-./license.txt}
+        target: /run/secrets/freesurfer-license
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${ECOLOC_MODELS_DIR:-./ecoloc-models}/supersynth/august-2025/SuperSynth_August_2025.pth
+        target: /usr/local/freesurfer/8.2.0-1/models/SuperSynth_August_2025.pth
+        read_only: true
+        bind:
+          create_host_path: false

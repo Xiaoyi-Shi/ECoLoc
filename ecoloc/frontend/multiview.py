@@ -1,0 +1,1660 @@
+"""Multi-viewport synchronized 2D/3D preview (`/?ui=multiview`) and Power Analysis tab (`/?ui=power`)."""
+
+from base64 import b64encode
+from copy import deepcopy
+from pathlib import Path
+import time
+
+import numpy as np
+import pyvista as pv
+from trame.ui.html import DivLayout
+from trame.widgets import client, html, vtk
+from vtkmodules.vtkCommonDataModel import vtkPiecewiseFunction
+from vtkmodules.vtkCommonMath import vtkMatrix4x4
+from vtkmodules.vtkRenderingCore import vtkColorTransferFunction, vtkVolume, vtkVolumeProperty
+from vtkmodules.vtkRenderingVolumeOpenGL2 import vtkSmartVolumeMapper
+
+from ecoloc.backend.asset_catalog import (
+    NATIVE as NATIVE_SPACE, build_asset_slice_renderer, get_case_preview_point,
+    transform_view_points,
+)
+from ecoloc.backend.placement import CONTACT_DIAMETER_MM
+from ecoloc.backend.workbench_service import build_array_visuals, build_slice_renderer
+
+from .scene import (
+    CAMERA_PRESETS,
+    CAMERA_PRESET_LOOKUP,
+    VASCULAR_SURFACE_COLOR,
+    VASCULAR_SURFACE_OPACITY,
+    VASCULAR_VOLUME_MODES,
+    _align_z_matrix,
+    _apply_volume_blend_mode,
+    _apply_volume_color_tf,
+    _apply_volume_opacity_tf,
+    layer_style,
+)
+
+
+MAX_PANES = 6
+PLANE_MODE_TO_LABEL = {
+    "sagittal": "矢状",
+    "coronal": "冠状",
+    "axial": "轴向",
+}
+PLANE_MODE_TITLES = {
+    "3d": "3D 视图",
+    "axial": "2D 轴向 (Z)",
+    "coronal": "2D 冠状 (Y)",
+    "sagittal": "2D 矢状 (X)",
+}
+# Step 1 voxel along each plane's normal by stepping an orthogonal plane in SliceRenderer.
+WHEEL_STEP_ORTHO = {
+    "sagittal": ("轴向", 1, 0),
+    "coronal": ("轴向", 0, -1),
+    "axial": ("矢状", 0, -1),
+}
+
+
+def _png_data_url(png_bytes):
+    return f"data:image/png;base64,{b64encode(png_bytes).decode('ascii')}"
+
+
+class MultiViewPaneScene:
+    """Lightweight per-pane 3D VTK scene mirroring layers, volumes, parcellations, and electrodes from main Scene."""
+
+    def __init__(self, wb, pane_id):
+        self.wb = wb
+        self.pane_id = pane_id
+        self.plotter = pv.Plotter(off_screen=True, window_size=(640, 480), lighting="light kit")
+        self.plotter.set_background("#0a1318")
+        self.populated = False
+        self.layer_actors = {}
+        self.layer_source_meshes = {}
+        self.volume_layers = {}
+        self.t1_slice_actors = {}
+        self.array_actors = {}
+        self.array_meshes = {}
+        self.contact_actors = {}
+        self.contact_is_disc = {}
+        self.disc_shapes = {}
+        self.contact_shape = pv.Sphere(radius=CONTACT_DIAMETER_MM / 2, theta_resolution=18, phi_resolution=14)
+        self.cursor_shape = pv.Sphere(radius=2.6, theta_resolution=22, phi_resolution=16)
+        self.cursor_actor = None
+        self.pick_names = {}
+        self.view = None
+        self.base_camera = None
+
+    def ensure_populated(self, pane_cfg, cursor_xyz):
+        first_populate = not self.populated
+        if first_populate:
+            self._init_cursor_actor()
+            self._sync_scene_layers(pane_cfg)
+            self._init_camera()
+            self.populated = True
+        self.apply_config(pane_cfg, cursor_xyz)
+        if first_populate and self.view is not None and self.base_camera is not None:
+            self.view.update()
+            self.view.push_camera(center_of_rotation=self.base_camera[1].tolist())
+
+    def _init_cursor_actor(self):
+        if self.cursor_actor is not None:
+            return
+        self.cursor_actor = self.plotter.add_mesh(
+            self.cursor_shape,
+            name=f"mv{self.pane_id}:cursor",
+            color="#fde047",
+            opacity=0.96,
+            smooth_shading=True,
+            ambient=0.65,
+            diffuse=0.55,
+            specular=0.45,
+            pickable=False,
+            reset_camera=False,
+            render=False,
+        )
+        self.cursor_actor.SetVisibility(False)
+
+    def _remove_pane_layer(self, lid):
+        actor = self.layer_actors.pop(lid, None)
+        self.layer_source_meshes.pop(lid, None)
+        was_vol = self.volume_layers.pop(lid, None) is not None
+        if actor is None:
+            return
+        if was_vol or isinstance(actor, vtkVolume):
+            self.plotter.renderer.RemoveViewProp(actor)
+        else:
+            self.plotter.remove_actor(actor, reset_camera=False, render=False)
+
+    def _upsert_volume_layer(self, lid, src_vol, *, visible):
+        grid = src_vol.get("grid")
+        affine = src_vol.get("affine")
+        if grid is None or affine is None:
+            return
+        color = src_vol.get("color", VASCULAR_SURFACE_COLOR)
+        opacity = float(src_vol.get("opacity", VASCULAR_SURFACE_OPACITY))
+        mode = src_vol.get("blend_mode", "composite")
+        if mode not in VASCULAR_VOLUME_MODES:
+            mode = "composite"
+
+        existing_meta = self.volume_layers.get(lid)
+        if existing_meta is not None and existing_meta.get("grid") is grid:
+            # Update style / blend mode in-place
+            if existing_meta.get("color") != color:
+                existing_meta["color"] = color
+                _apply_volume_color_tf(existing_meta["ctf"], color)
+            if existing_meta.get("blend_mode") != mode:
+                existing_meta["blend_mode"] = mode
+                _apply_volume_blend_mode(existing_meta["mapper"], existing_meta["prop"], mode)
+                _apply_volume_opacity_tf(existing_meta["pwf"], opacity, blend_mode=mode)
+                existing_meta["opacity"] = opacity
+            elif abs(float(existing_meta.get("opacity", -1.0)) - opacity) > 1e-6:
+                existing_meta["opacity"] = opacity
+                _apply_volume_opacity_tf(existing_meta["pwf"], opacity, blend_mode=mode)
+            self.layer_actors[lid].SetVisibility(bool(visible))
+            return
+
+        # Rebuild volume actor (new grid or switched from surface -> volume)
+        self._remove_pane_layer(lid)
+        mapper = vtkSmartVolumeMapper()
+        mapper.SetInputData(grid)
+        mapper.SetScalarModeToUsePointData()
+        mapper.SelectScalarArray("vesselness")
+        mapper.SetSampleDistance(0.5)
+        mapper.SetAutoAdjustSampleDistances(True)
+
+        ctf = vtkColorTransferFunction()
+        _apply_volume_color_tf(ctf, color)
+        pwf = vtkPiecewiseFunction()
+        _apply_volume_opacity_tf(pwf, opacity, blend_mode=mode)
+
+        prop = vtkVolumeProperty()
+        prop.SetColor(ctf)
+        prop.SetScalarOpacity(pwf)
+        prop.SetScalarOpacityUnitDistance(1.2)
+        prop.SetInterpolationTypeToLinear()
+        prop.SetIndependentComponents(True)
+        _apply_volume_blend_mode(mapper, prop, mode)
+
+        volume = vtkVolume()
+        volume.SetMapper(mapper)
+        volume.SetProperty(prop)
+        volume.SetPickable(False)
+        matrix = vtkMatrix4x4()
+        arr = np.asarray(affine, dtype=float)
+        for row in range(4):
+            for col in range(4):
+                matrix.SetElement(row, col, float(arr[row, col]))
+        volume.SetUserMatrix(matrix)
+        volume.SetVisibility(bool(visible))
+        self.plotter.renderer.AddVolume(volume)
+        self.layer_actors[lid] = volume
+        self.volume_layers[lid] = {
+            "grid": grid,
+            "color": color,
+            "opacity": opacity,
+            "blend_mode": mode,
+            "mapper": mapper,
+            "prop": prop,
+            "ctf": ctf,
+            "pwf": pwf,
+        }
+
+    def _upsert_surface_layer(self, lid, shared_mesh, layer_meta, *, visible, wireframe, show_parc):
+        wb = self.wb
+        if shared_mesh is None or shared_mesh.n_cells == 0:
+            self._remove_pane_layer(lid)
+            return
+
+        case_layer = next((item for item in wb.case.layers if item.layer_id == lid), None)
+        if layer_meta is not None:
+            color = layer_meta.get("color", "#cbd5e1")
+            opacity = float(layer_meta.get("opacity", 1.0))
+        elif case_layer is not None:
+            color, opacity = layer_style(case_layer, synthetic=wb.case.synthetic)
+        else:
+            color, opacity = VASCULAR_SURFACE_COLOR, VASCULAR_SURFACE_OPACITY
+
+        is_placement = bool(
+            (case_layer is not None and case_layer.placement_surface)
+            or lid in wb.scene.imported_placement_surfaces
+            or lid in wb.envelope_boundaries
+        )
+        need_rebuild = (
+            lid in self.volume_layers
+            or lid not in self.layer_actors
+            or self.layer_source_meshes.get(lid) is not shared_mesh
+        )
+        if need_rebuild:
+            self._remove_pane_layer(lid)
+            ambient = .16 if not is_placement else .22
+            specular = .22 if not is_placement else .12
+            actor = self.plotter.add_mesh(
+                shared_mesh,
+                name=f"mv{self.pane_id}:{lid}",
+                color=color,
+                opacity=opacity,
+                pickable=(lid != "vascular-3d-surface"),
+                smooth_shading=True,
+                ambient=ambient,
+                diffuse=.82,
+                specular=specular,
+                specular_power=24,
+                reset_camera=False,
+                render=False,
+            )
+            self.layer_actors[lid] = actor
+            self.layer_source_meshes[lid] = shared_mesh
+        else:
+            actor = self.layer_actors[lid]
+            actor.prop.color = color
+            actor.prop.opacity = opacity
+
+        if wireframe:
+            actor.prop.SetRepresentationToWireframe()
+        else:
+            actor.prop.SetRepresentationToSurface()
+
+        actor.SetVisibility(bool(visible))
+        actor.SetPickable(bool(visible) and lid != "vascular-3d-surface")
+
+        if lid in wb.scene.parcellated_layers:
+            mapper = actor.mapper
+            mapper.SetScalarModeToUseCellData()
+            mapper.SelectColorArray("parcellation_rgb")
+            mapper.SetColorModeToDirectScalars()
+            mapper.SetScalarVisibility(bool(show_parc and wb.state.parcellation_available))
+            mapper.Modified()
+
+    def _sync_scene_layers(self, pane_cfg):
+        wb = self.wb
+        visible_layers = set(pane_cfg.get("visible_layers") or ())
+        wireframe_layers = set(pane_cfg.get("wireframe_layers") or ())
+        show_parc = bool(pane_cfg.get("show_parcellation", True))
+        meta_by_id = {item["id"]: item for item in (wb.state.layers or ())}
+        active_ids = set(wb.scene.layers.keys())
+
+        # Prune any layers removed from the main scene
+        for stale_id in list(self.layer_actors.keys() - active_ids):
+            self._remove_pane_layer(stale_id)
+
+        # Mirror every current layer in the main scene (case layers, vascular surface/volume, T1 surface, derived envelopes)
+        ordered_ids = [item["id"] for item in (wb.state.layers or ()) if item["id"] in active_ids]
+        for lid in active_ids:
+            if lid not in ordered_ids:
+                ordered_ids.append(lid)
+
+        for lid in ordered_ids:
+            vis = lid in visible_layers
+            if lid in wb.scene.volume_layers:
+                self._upsert_volume_layer(lid, wb.scene.volume_layers[lid], visible=vis)
+            else:
+                shared_mesh = wb.scene.layer_meshes.get(lid)
+                self._upsert_surface_layer(
+                    lid,
+                    shared_mesh,
+                    meta_by_id.get(lid),
+                    visible=vis,
+                    wireframe=(lid in wireframe_layers),
+                    show_parc=show_parc,
+                )
+
+    def _init_camera(self):
+        pos, focal, up, scale = self.wb.scene.base_camera
+        cam = self.plotter.camera
+        cam.SetPosition(*pos)
+        cam.SetFocalPoint(*focal)
+        cam.SetViewUp(*up)
+        cam.SetParallelProjection(True)
+        cam.SetParallelScale(float(scale))
+        self.plotter.renderer.ResetCameraClippingRange()
+        self.base_camera = (pos.copy(), focal.copy(), up.copy(), float(scale))
+
+    def apply_config(self, pane_cfg, cursor_xyz):
+        self._sync_scene_layers(pane_cfg)
+        self.sync_electrodes(show=bool(pane_cfg.get("show_electrodes", True)))
+        self.sync_cursor(cursor_xyz, visible=bool(pane_cfg.get("show_cursor", True)))
+        self.sync_t1_slices(pane_cfg, cursor_xyz)
+        self.refresh_pick_names()
+
+    def refresh_pick_names(self):
+        if self.view is None:
+            return
+        self.pick_names = {
+            self.view.get_scene_object_id(actor): lid
+            for lid, actor in self.layer_actors.items()
+            if lid not in self.volume_layers and (lid in self.wb.scene.pick_layers or lid in self.wb.cortical_layers)
+        }
+
+    def sync_cursor(self, xyz, *, visible=True):
+        if self.cursor_actor is None:
+            return
+        if xyz is None or not visible:
+            self.cursor_actor.SetVisibility(False)
+            return
+        self.cursor_actor.position = tuple(float(v) for v in xyz)
+        self.cursor_actor.SetVisibility(True)
+
+    def sync_t1_slices(self, pane_cfg, cursor_xyz):
+        t1_axes = (
+            bool(pane_cfg.get("t1_slice_0", False)),
+            bool(pane_cfg.get("t1_slice_1", False)),
+            bool(pane_cfg.get("t1_slice_2", False)),
+        )
+        opacity = float(pane_cfg.get("t1_slice_opacity", 0.85))
+        if not any(t1_axes):
+            for axis in list(self.t1_slice_actors):
+                actor = self.t1_slice_actors.pop(axis)
+                self.plotter.remove_actor(actor, reset_camera=False, render=False)
+            return
+        vol = self.wb._ensure_t1_volume()
+        if vol is None or not vol.valid:
+            return
+        indices = vol.default_indices
+        if cursor_xyz is not None:
+            mapped = vol.point_to_indices(cursor_xyz)
+            if mapped is not None:
+                indices = mapped
+        for axis in range(3):
+            existing = self.t1_slice_actors.pop(axis, None)
+            if existing is not None:
+                self.plotter.remove_actor(existing, reset_camera=False, render=False)
+            if not t1_axes[axis]:
+                continue
+            idx = min(max(int(indices[axis]), 0), vol.shape[axis] - 1)
+            corners, tcoords, rgb = vol.slice_quad(axis, idx)
+            plane = pv.PolyData(
+                np.asarray(corners, dtype=np.float32),
+                faces=np.array([4, 0, 1, 2, 3], dtype=int),
+            )
+            plane.active_texture_coordinates = np.asarray(tcoords, dtype=np.float32)
+            texture = pv.numpy_to_texture(np.ascontiguousarray(rgb, dtype=np.uint8))
+            self.t1_slice_actors[axis] = self.plotter.add_mesh(
+                plane,
+                name=f"mv{self.pane_id}:t1-slice-{axis}",
+                texture=texture,
+                lighting=False,
+                opacity=opacity,
+                pickable=False,
+                reset_camera=False,
+                render=False,
+            )
+
+    def _disc_shape(self, diameter_mm):
+        key = round(float(diameter_mm or 2.3), 2)
+        shape = self.disc_shapes.get(key)
+        if shape is None:
+            shape = pv.Cylinder(
+                center=(0.0, 0.0, 0.0), direction=(0.0, 0.0, 1.0),
+                radius=max(0.4, key / 2.0), height=0.48, resolution=20, capping=True,
+            ).triangulate()
+            self.disc_shapes[key] = shape
+        return shape
+
+    def _upsert_array_part(self, array_id, part, new_mesh, *, visible, **add_kwargs):
+        group = self.array_actors.setdefault(array_id, {})
+        meshes = self.array_meshes.setdefault(array_id, {})
+        has_geom = visible and new_mesh is not None and new_mesh.n_cells > 0
+        actor = group.get(part)
+        if not has_geom:
+            if actor is not None:
+                actor.SetVisibility(False)
+            return
+        if actor is None:
+            persistent = new_mesh.copy(deep=True)
+            actor = self.plotter.add_mesh(
+                persistent,
+                name=f"mv{self.pane_id}:array:{array_id}:{part}",
+                pickable=False,
+                reset_camera=False,
+                render=False,
+                **add_kwargs,
+            )
+            group[part] = actor
+            meshes[part] = persistent
+        else:
+            persistent = meshes[part]
+            persistent.copy_from(new_mesh)
+            persistent.Modified()
+            if "color" in add_kwargs:
+                actor.prop.color = add_kwargs["color"]
+            if "opacity" in add_kwargs:
+                actor.prop.opacity = float(add_kwargs["opacity"])
+        actor.SetVisibility(True)
+
+    def sync_electrodes(self, *, show=True):
+        placement = self.wb.placement
+        arrays = getattr(placement, "arrays", ()) or ()
+        array_lookup = {arr.array_id: arr for arr in arrays}
+        keep_ids = {arr.array_id for arr in arrays} if show else set()
+        for stale_id in list(self.array_actors.keys() - keep_ids):
+            for actor in self.array_actors.pop(stale_id).values():
+                self.plotter.remove_actor(actor, reset_camera=False, render=False)
+            self.array_meshes.pop(stale_id, None)
+        if show:
+            for arr in arrays:
+                surf_id = arr.surface_id if arr.surface_id in self.wb.scene.pick_layers else self.wb.placement_surface()
+                surf = self.wb.scene.pick_layers.get(surf_id) if surf_id else None
+                vis = build_array_visuals(placement, arr.array_id, surface=surf, include_gizmo=False, preview=True)
+                arr_vis = bool(arr.visible)
+                opacity = max(0.08, min(0.95, float(arr.silicone_opacity)))
+                self._upsert_array_part(
+                    arr.array_id, "silicone", vis.silicone_mesh, visible=arr_vis,
+                    color=arr.silicone_color, opacity=opacity, smooth_shading=True,
+                    ambient=0.28, diffuse=0.68, specular=0.48, specular_power=36,
+                )
+                self._upsert_array_part(
+                    arr.array_id, "marker", vis.first_marker_mesh, visible=arr_vis,
+                    color="#fbbf24", opacity=0.95, smooth_shading=True,
+                    ambient=0.50, diffuse=0.70, specular=0.35,
+                )
+
+        localized = {c.name for c in placement.contacts if c.xyz_mm is not None} if show else set()
+        for stale_name in list(self.contact_actors.keys() - localized):
+            self.plotter.remove_actor(self.contact_actors.pop(stale_name), reset_camera=False, render=False)
+            self.contact_is_disc.pop(stale_name, None)
+        if not show:
+            return
+        for contact in placement.contacts:
+            if contact.xyz_mm is None:
+                continue
+            arr = array_lookup.get(getattr(contact, "array_id", None))
+            normal = getattr(contact, "normal_mm", None)
+            use_disc = bool(arr is not None or normal is not None)
+            diameter = (
+                getattr(contact, "contact_diameter_mm", None)
+                or (arr.contact_diameter_mm if arr is not None else None)
+                or 2.3
+            )
+            disc_key = round(float(diameter), 2) if use_disc else None
+            if contact.name not in self.contact_actors or self.contact_is_disc.get(contact.name) != disc_key:
+                if contact.name in self.contact_actors:
+                    self.plotter.remove_actor(self.contact_actors.pop(contact.name), reset_camera=False, render=False)
+                shape = self._disc_shape(diameter) if use_disc else self.contact_shape
+                self.contact_actors[contact.name] = self.plotter.add_mesh(
+                    shape,
+                    name=f"mv{self.pane_id}:contact:{contact.name}",
+                    color="#e5e7eb" if use_disc else "#f2d49a",
+                    smooth_shading=True,
+                    ambient=0.38, diffuse=0.72, specular=0.55,
+                    pickable=False, reset_camera=False, render=False,
+                )
+                self.contact_is_disc[contact.name] = disc_key
+            actor = self.contact_actors[contact.name]
+            visible = True if arr is None else bool(arr.visible)
+            selected = contact.name == placement.selected
+            actor.SetVisibility(visible)
+            x, y, z = contact.xyz_mm
+            if use_disc:
+                lift = 0.12 + 0.5 * (float(arr.silicone_thickness_mm) if arr is not None else 0.65)
+                nvec = np.asarray(normal if normal is not None else (0.0, 0.0, 1.0), dtype=float)
+                nn = float(np.linalg.norm(nvec))
+                nvec = nvec / nn if np.isfinite(nn) and nn > 1e-8 else np.array([0.0, 0.0, 1.0])
+                pos = np.array([x, y, z], dtype=float) + lift * nvec
+                actor.position = (0.0, 0.0, 0.0)
+                actor.scale = (1.0, 1.0, 1.0)
+                actor.SetUserMatrix(_align_z_matrix(pos, nvec, scale=(1.18 if selected else 1.0)))
+            else:
+                if actor.GetUserMatrix() is not None:
+                    actor.SetUserMatrix(None)
+                actor.position = (x, y, z)
+                actor.scale = (1.35,) * 3 if selected else (1.0,) * 3
+            actor.prop.color = "#7af5cb" if selected else ("#e5e7eb" if use_disc else "#f2d49a")
+
+    def apply_camera_preset(self, preset_id):
+        if preset_id == "reset":
+            if self.base_camera is not None:
+                pos, focal, up, scale = self.base_camera
+                cam = self.plotter.camera
+                cam.SetPosition(*pos)
+                cam.SetFocalPoint(*focal)
+                cam.SetViewUp(*up)
+                cam.SetParallelProjection(True)
+                cam.SetParallelScale(float(scale))
+                self.plotter.renderer.ResetCameraClippingRange()
+                return focal.tolist()
+            return None
+        preset = CAMERA_PRESET_LOOKUP.get(str(preset_id or "").strip().lower())
+        if preset is None:
+            return None
+        cam = self.plotter.camera
+        focal = np.asarray(cam.GetFocalPoint(), dtype=float)
+        pos = np.asarray(cam.GetPosition(), dtype=float)
+        dist = float(np.linalg.norm(pos - focal))
+        if not np.isfinite(dist) or dist < 1.0:
+            dist = 250.0
+        cam.SetPosition(*(focal + dist * np.asarray(preset["offset"], dtype=float)))
+        cam.SetFocalPoint(*focal)
+        cam.SetViewUp(*preset["up"])
+        self.plotter.renderer.ResetCameraClippingRange()
+        return focal.tolist()
+
+
+class MultiViewController:
+    """Manages up to 6 independent or linked 2D/3D viewports in the `/?ui=multiview` tab."""
+
+    def __init__(self, wb):
+        self.wb = wb
+        self.state = wb.state
+        self.activated = False
+        self.scenes = [MultiViewPaneScene(wb, i) for i in range(MAX_PANES)]
+        self._renderer_cache = {}
+        self._pane_cursors = {}
+        self._last_preview_sync = 0.0
+        self.linked_xyz = self._initial_cursor_xyz()
+        self.panes = self._initial_panes()
+        self._init_state()
+
+    def _initial_cursor_xyz(self):
+        wb = self.wb
+        contact = wb.placement.contact(wb.placement.selected)
+        if contact.xyz_mm is not None:
+            return tuple(float(v) for v in contact.xyz_mm)
+        for item in wb.placement.contacts:
+            if item.xyz_mm is not None:
+                return tuple(float(v) for v in item.xyz_mm)
+        if wb.case.reference_image is not None:
+            preview = get_case_preview_point(wb.case)
+            if preview is not None:
+                return tuple(float(v) for v in preview)
+        centre = np.asarray(wb.scene.plotter.center, dtype=float)
+        if centre.shape == (3,) and np.isfinite(centre).all():
+            return tuple(float(v) for v in centre)
+        return (0.0, 0.0, 0.0)
+
+    def _default_visible_layers(self):
+        layers = [item["id"] for item in (self.state.layers or ()) if item.get("visible", True)]
+        if "vascular-3d-surface" in self.wb.scene.layers and "vascular-3d-surface" not in layers:
+            layers.append("vascular-3d-surface")
+        return layers
+
+    def _default_wireframe_layers(self):
+        return [
+            item["id"] for item in (self.state.layers or ())
+            if item.get("wireframe") and not item.get("is_volume")
+        ]
+
+    def _default_modality(self):
+        mods = self.state.slice_modalities or []
+        return mods[0]["id"] if mods else "reference"
+
+    def _default_overlays(self):
+        return list(self.state.slice_overlays or ())
+
+    def _make_pane(
+        self,
+        pane_id,
+        mode="3d",
+        *,
+        linked=True,
+        visible_layers=None,
+        wireframe_layers=None,
+        show_parcellation=None,
+        show_electrodes=True,
+    ):
+        vis = list(visible_layers) if visible_layers is not None else self._default_visible_layers()
+        wires = list(wireframe_layers) if wireframe_layers is not None else self._default_wireframe_layers()
+        parc_flag = bool(self.state.parcellation_enabled) if show_parcellation is None else bool(show_parcellation)
+        return {
+            "id": pane_id,
+            "mode": mode,
+            "linked": bool(linked),
+            "visible_layers": vis,
+            "wireframe_layers": wires,
+            "show_parcellation": parc_flag,
+            "show_electrodes": bool(show_electrodes),
+            "show_cursor": True,
+            "t1_slice_0": False,
+            "t1_slice_1": False,
+            "t1_slice_2": False,
+            "t1_slice_opacity": 0.85,
+            "modality": self._default_modality(),
+            "overlays": self._default_overlays(),
+            "space": NATIVE_SPACE,
+            "window_low": "",
+            "window_high": "",
+            "u": 0.5,
+            "v": 0.5,
+            "cursor_text": self._fmt_xyz(self.linked_xyz),
+        }
+
+    def _build_six_pane_layout(self):
+        """Default 2x3 layout: Top row 3x 3D comparison views; Bottom row Sagittal (X), Coronal (Y), Axial (Z)."""
+        all_visible = self._default_visible_layers()
+        cortical_ids = set(self.wb.cortical_layers.keys())
+        non_cortical = [lid for lid in all_visible if lid not in cortical_ids]
+        cortical_plus_vasc = [
+            lid for lid in all_visible if lid in cortical_ids or lid == "vascular-3d-surface"
+        ]
+        # Fall back gracefully when a synthetic or minimal case has no cortical/non-cortical split
+        pane1_layers = non_cortical if non_cortical else all_visible
+        pane2_layers = cortical_plus_vasc if cortical_plus_vasc else all_visible
+        has_2d = self.wb.case.reference_image is not None
+
+        specs = [
+            ("3d", all_visible, True),
+            ("3d", pane1_layers, True),
+            ("3d", pane2_layers, False),
+        ]
+        if has_2d:
+            specs.extend([
+                ("sagittal", all_visible, True),
+                ("coronal", all_visible, True),
+                ("axial", all_visible, True),
+            ])
+        else:
+            specs.extend([
+                ("3d", all_visible, True),
+                ("3d", pane1_layers, True),
+                ("3d", pane2_layers, False),
+            ])
+        panes = []
+        for idx, (mode, vis_layers, show_elec) in enumerate(specs):
+            pane = self._make_pane(
+                idx,
+                mode,
+                linked=True,
+                visible_layers=vis_layers,
+                show_electrodes=show_elec,
+            )
+            self._pane_cursors[idx] = self.linked_xyz
+            panes.append(pane)
+        return panes
+
+    def _initial_panes(self):
+        if self.wb.case.reference_image is not None:
+            return self._build_six_pane_layout()
+        panes = []
+        for idx in range(2):
+            pane = self._make_pane(idx, "3d", linked=True)
+            self._pane_cursors[idx] = self.linked_xyz
+            panes.append(pane)
+        return panes
+
+    @staticmethod
+    def _fmt_xyz(xyz):
+        if xyz is None:
+            return "—"
+        return f"{xyz[0]:.1f} / {xyz[1]:.1f} / {xyz[2]:.1f} mm"
+
+    def _init_state(self):
+        updates = {
+            "mv_panes": deepcopy(self.panes),
+            "mv_max_panes": MAX_PANES,
+            "mv_linked_cursor_text": self._fmt_xyz(self.linked_xyz),
+            "mv_status": "点击「联动」可同步各窗口 3D 视角及 2D↔3D 十字光标定位。",
+            "mv_has_2d": self.wb.case.reference_image is not None,
+        }
+        by_id = {p["id"]: p for p in self.panes}
+        for i in range(MAX_PANES):
+            p = by_id.get(i)
+            updates[f"mv_img_{i}"] = ""
+            updates[f"mv_pane_active_{i}"] = p is not None
+            updates[f"mv_pane_mode_{i}"] = p["mode"] if p is not None else "3d"
+            updates[f"mv_pane_linked_{i}"] = bool(p["linked"]) if p is not None else True
+            updates[f"mv_pane_u_{i}"] = float(p["u"]) if p is not None else 0.5
+            updates[f"mv_pane_v_{i}"] = float(p["v"]) if p is not None else 0.5
+            updates[f"mv_pane_cursor_{i}"] = p["cursor_text"] if p is not None else self._fmt_xyz(self.linked_xyz)
+        self.state.update(updates)
+
+    def _sync_pane_state(self):
+        by_id = {p["id"]: p for p in self.panes}
+        self.state.mv_panes = deepcopy(self.panes)
+        self.state.dirty("mv_panes")
+        self.state.mv_linked_cursor_text = self._fmt_xyz(self.linked_xyz)
+        for i in range(MAX_PANES):
+            p = by_id.get(i)
+            self.state[f"mv_pane_active_{i}"] = p is not None
+            if p is not None:
+                self.state[f"mv_pane_mode_{i}"] = p["mode"]
+                self.state[f"mv_pane_linked_{i}"] = bool(p["linked"])
+                self.state[f"mv_pane_u_{i}"] = float(p.get("u", 0.5))
+                self.state[f"mv_pane_v_{i}"] = float(p.get("v", 0.5))
+                self.state[f"mv_pane_cursor_{i}"] = str(p.get("cursor_text") or self._fmt_xyz(self.linked_xyz))
+
+    def _pane(self, pane_id):
+        pid = int(pane_id)
+        return next((p for p in self.panes if p["id"] == pid), None)
+
+    def _pane_cursor(self, pane):
+        if pane["linked"]:
+            return self.linked_xyz
+        return self._pane_cursors.get(pane["id"], self.linked_xyz)
+
+    def _renderer_for_pane(self, pane):
+        wb = self.wb
+        if wb.case.reference_image is None:
+            return None
+        modality = pane.get("modality") or self._default_modality()
+        overlays = tuple(sorted(pane.get("overlays") or ()))
+        space = pane.get("space") or NATIVE_SPACE
+        low_s = str(pane.get("window_low") or "").strip()
+        high_s = str(pane.get("window_high") or "").strip()
+        window = None
+        if low_s and high_s:
+            try:
+                low_v, high_v = float(low_s), float(high_s)
+                if np.isfinite(low_v) and np.isfinite(high_v) and low_v < high_v:
+                    window = (low_v, high_v)
+            except ValueError:
+                window = None
+        method = getattr(wb.case, "active_vascular_method", None)
+        key = (id(wb.case), space, modality, overlays, window, method)
+        cached = self._renderer_cache.get(key)
+        if cached is not None:
+            return cached
+        if wb.case.assets is not None:
+            renderer = build_asset_slice_renderer(
+                wb.case, modality=modality, overlay_ids=overlays, window=window, space=space,
+            )
+        else:
+            renderer = build_slice_renderer(wb.case)
+        if len(self._renderer_cache) > 16:
+            self._renderer_cache.clear()
+        self._renderer_cache[key] = renderer
+        return renderer
+
+    def _render_2d_pane(self, pane):
+        renderer = self._renderer_for_pane(pane)
+        if renderer is None:
+            return
+        xyz = self._pane_cursor(pane)
+        if xyz is None:
+            return
+        space = pane.get("space") or NATIVE_SPACE
+        query_xyz = xyz
+        if space != NATIVE_SPACE and self.wb.case.assets is not None:
+            mapped = transform_view_points(self.wb.case, [xyz], space)
+            if mapped and mapped[0] is not None:
+                query_xyz = mapped[0]
+        target_label = PLANE_MODE_TO_LABEL.get(pane["mode"], "轴向")
+        dynamic_masks = self.wb._dynamic_slice_masks(space) if space == NATIVE_SPACE else ()
+        slices = renderer.render_view(query_xyz, dynamic_masks=dynamic_masks)
+        for label, png, u, v in slices:
+            if label == target_label:
+                if png is not None:
+                    self.state[f"mv_img_{pane['id']}"] = _png_data_url(png)
+                pane["u"] = float(u)
+                pane["v"] = float(v)
+                pane["cursor_text"] = self._fmt_xyz(xyz)
+                break
+
+    def _render_3d_pane(self, pane, *, update_view=True):
+        scene = self.scenes[pane["id"]]
+        xyz = self._pane_cursor(pane)
+        pane["cursor_text"] = self._fmt_xyz(xyz)
+        scene.ensure_populated(pane, xyz)
+        if update_view and scene.view is not None:
+            scene.view.update()
+
+    def _render_pane(self, pane, *, update_view=True):
+        if pane["mode"] == "3d":
+            self._render_3d_pane(pane, update_view=update_view)
+        else:
+            self._render_2d_pane(pane)
+
+    def init_multiview(self):
+        self.activated = True
+        for pane in self.panes:
+            self._render_pane(pane, update_view=True)
+        self._sync_pane_state()
+
+    def on_placement_updated(self, *, preview_throttle=False):
+        if not self.activated:
+            return
+        if preview_throttle:
+            now = time.monotonic()
+            if now - self._last_preview_sync < 0.085:
+                return
+            self._last_preview_sync = now
+        for pane in self.panes:
+            if pane["mode"] == "3d" and self.scenes[pane["id"]].populated:
+                self.scenes[pane["id"]].sync_electrodes(show=bool(pane.get("show_electrodes", True)))
+                if self.scenes[pane["id"]].view is not None:
+                    self.scenes[pane["id"]].view.update()
+
+    def on_parcellation_updated(self, *, enabled=None):
+        if enabled is not None:
+            for pane in self.panes:
+                pane["show_parcellation"] = bool(enabled)
+        if not self.activated:
+            self._sync_pane_state()
+            return
+        for pane in self.panes:
+            if pane["mode"] == "3d" and self.scenes[pane["id"]].populated:
+                self._render_3d_pane(pane, update_view=True)
+        self._sync_pane_state()
+
+    def on_layers_updated(self, *, added_layer_ids=(), replaced_ids=None, invalidate_2d=False):
+        """Real-time sync when main workbench changes vascular threshold/mode/depth, layer color/opacity, T1, or envelopes."""
+        active_ids = set(self.wb.scene.layers.keys())
+        vol_ids = set(self.wb.scene.volume_layers.keys())
+        added = tuple(added_layer_ids or ())
+        replaced = dict(replaced_ids or {})
+
+        for pane in self.panes:
+            vis = list(pane.get("visible_layers") or ())
+            wires = list(pane.get("wireframe_layers") or ())
+            for old_id, new_id in replaced.items():
+                if old_id in vis:
+                    vis = [new_id if x == old_id else x for x in vis]
+                if old_id in wires:
+                    wires = [new_id if x == old_id else x for x in wires]
+            for lid in added:
+                if lid in active_ids and lid not in vis:
+                    vis.append(lid)
+            # Prune removed layers and strip wireframe from volume layers
+            pane["visible_layers"] = [lid for lid in dict.fromkeys(vis) if lid in active_ids]
+            pane["wireframe_layers"] = [
+                lid for lid in dict.fromkeys(wires) if lid in active_ids and lid not in vol_ids
+            ]
+
+        if invalidate_2d:
+            self._renderer_cache.clear()
+
+        if not self.activated:
+            self._sync_pane_state()
+            return
+
+        for pane in self.panes:
+            if pane["mode"] == "3d":
+                if self.scenes[pane["id"]].populated:
+                    self._render_3d_pane(pane, update_view=True)
+            elif invalidate_2d:
+                self._render_2d_pane(pane)
+        self._sync_pane_state()
+
+    def add_pane(self, mode="3d"):
+        if len(self.panes) >= MAX_PANES:
+            self.state.mv_status = f"最多同时平铺 {MAX_PANES} 个视图窗口。"
+            return
+        used = {p["id"] for p in self.panes}
+        next_id = next(i for i in range(MAX_PANES) if i not in used)
+        if mode != "3d" and self.wb.case.reference_image is None:
+            mode = "3d"
+        pane = self._make_pane(next_id, mode, linked=True)
+        self._pane_cursors[next_id] = self.linked_xyz
+        self.panes.append(pane)
+        self.activated = True
+        self._render_pane(pane, update_view=True)
+        self._sync_pane_state()
+        self.state.mv_status = f"已新增窗口 #{next_id + 1}（{PLANE_MODE_TITLES.get(mode, mode)}）。"
+
+    def remove_pane(self, pane_id):
+        if len(self.panes) <= 1:
+            self.state.mv_status = "至少保留 1 个预览窗口。"
+            return
+        pid = int(pane_id)
+        self.panes = [p for p in self.panes if p["id"] != pid]
+        self._sync_pane_state()
+        self.state.mv_status = f"已关闭窗口 #{pid + 1}。"
+
+    def apply_preset(self, preset):
+        has_2d = self.wb.case.reference_image is not None
+        if preset == "six":
+            self.panes = self._build_six_pane_layout()
+        else:
+            if preset == "quad" and has_2d:
+                modes = ("3d", "sagittal", "coronal", "axial")
+            elif preset == "dual3d":
+                modes = ("3d", "3d")
+            else:
+                modes = ("3d",)
+            self.panes = []
+            for idx, mode in enumerate(modes):
+                pane = self._make_pane(idx, mode, linked=True)
+                self._pane_cursors[idx] = self.linked_xyz
+                self.panes.append(pane)
+        self.activated = True
+        for pane in self.panes:
+            self._render_pane(pane, update_view=True)
+        self._sync_pane_state()
+        self.state.mv_status = f"已切换至 {len(self.panes)} 窗口布局。"
+
+    def set_pane_mode(self, pane_id, mode):
+        pane = self._pane(pane_id)
+        if pane is None or mode not in PLANE_MODE_TITLES:
+            return
+        if mode != "3d" and self.wb.case.reference_image is None:
+            self.state.mv_status = "当前病例缺少三维参考 MRI，无法切换为 2D 切面。"
+            return
+        pane["mode"] = mode
+        self.activated = True
+        self._render_pane(pane, update_view=True)
+        self._sync_pane_state()
+
+    def toggle_pane_link(self, pane_id):
+        pane = self._pane(pane_id)
+        if pane is None:
+            return
+        pane["linked"] = not pane["linked"]
+        if pane["linked"]:
+            self._pane_cursors[pane["id"]] = self.linked_xyz
+            self._render_pane(pane, update_view=True)
+            self.state.mv_status = f"窗口 #{pane['id'] + 1} 已开启联动同步。"
+        else:
+            self._pane_cursors[pane["id"]] = self.linked_xyz
+            self.state.mv_status = f"窗口 #{pane['id'] + 1} 已切换为独立视角。"
+        self._sync_pane_state()
+
+    def toggle_pane_layer(self, pane_id, layer_id, visible):
+        pane = self._pane(pane_id)
+        if pane is None:
+            return
+        layers = list(pane.get("visible_layers") or ())
+        if bool(visible):
+            if layer_id not in layers:
+                layers.append(layer_id)
+        else:
+            layers = [item for item in layers if item != layer_id]
+        pane["visible_layers"] = layers
+        if pane["mode"] == "3d":
+            self._render_3d_pane(pane, update_view=True)
+        self._sync_pane_state()
+
+    def toggle_pane_layer_wireframe(self, pane_id, layer_id):
+        pane = self._pane(pane_id)
+        if pane is None or layer_id in self.wb.scene.volume_layers:
+            return
+        wires = list(pane.get("wireframe_layers") or ())
+        if layer_id in wires:
+            wires = [item for item in wires if item != layer_id]
+        else:
+            wires.append(layer_id)
+        pane["wireframe_layers"] = wires
+        if pane["mode"] == "3d":
+            self._render_3d_pane(pane, update_view=True)
+        self._sync_pane_state()
+
+    def set_pane_option(self, pane_id, key, value):
+        pane = self._pane(pane_id)
+        if pane is None:
+            return
+        allowed = {
+            "show_parcellation", "show_electrodes", "show_cursor",
+            "t1_slice_0", "t1_slice_1", "t1_slice_2", "t1_slice_opacity",
+            "modality", "space", "window_low", "window_high",
+        }
+        if key not in allowed:
+            return
+        if key == "t1_slice_opacity":
+            try:
+                value = min(1.0, max(0.15, float(value)))
+            except (TypeError, ValueError):
+                return
+        elif key in ("show_parcellation", "show_electrodes", "show_cursor", "t1_slice_0", "t1_slice_1", "t1_slice_2"):
+            value = bool(value)
+        pane[key] = value
+        self._render_pane(pane, update_view=True)
+        self._sync_pane_state()
+
+    def toggle_pane_overlay(self, pane_id, overlay_id, enabled):
+        pane = self._pane(pane_id)
+        if pane is None:
+            return
+        overlays = list(pane.get("overlays") or ())
+        if bool(enabled):
+            if overlay_id not in overlays:
+                overlays.append(overlay_id)
+        else:
+            overlays = [item for item in overlays if item != overlay_id]
+        pane["overlays"] = overlays
+        if pane["mode"] != "3d":
+            self._render_2d_pane(pane)
+        self._sync_pane_state()
+
+    def apply_pane_camera_preset(self, pane_id, preset_id):
+        pane = self._pane(pane_id)
+        if pane is None or pane["mode"] != "3d":
+            return
+        scene = self.scenes[pane["id"]]
+        scene.ensure_populated(pane, self._pane_cursor(pane))
+        focal = scene.apply_camera_preset(preset_id)
+        if focal is not None and scene.view is not None:
+            scene.view.push_camera(center_of_rotation=focal)
+            if pane["linked"]:
+                for other in self.panes:
+                    if other["id"] != pane["id"] and other["mode"] == "3d" and other["linked"]:
+                        oscene = self.scenes[other["id"]]
+                        oscene.ensure_populated(other, self._pane_cursor(other))
+                        ofocal = oscene.apply_camera_preset(preset_id)
+                        if ofocal is not None and oscene.view is not None:
+                            oscene.view.push_camera(center_of_rotation=ofocal)
+
+    def _propagate_cursor(self, source_pane, new_xyz):
+        xyz = tuple(float(v) for v in new_xyz)
+        self._pane_cursors[source_pane["id"]] = xyz
+        if source_pane["linked"]:
+            self.linked_xyz = xyz
+            for pane in self.panes:
+                if pane["linked"]:
+                    self._pane_cursors[pane["id"]] = xyz
+                    self._render_pane(pane, update_view=True)
+        else:
+            self._render_pane(source_pane, update_view=True)
+        self._sync_pane_state()
+
+    def click_2d(self, pane_id, u, v):
+        pane = self._pane(pane_id)
+        if pane is None or pane["mode"] == "3d":
+            return
+        renderer = self._renderer_for_pane(pane)
+        if renderer is None:
+            return
+        label = PLANE_MODE_TO_LABEL.get(pane["mode"], "轴向")
+        anchor = self._pane_cursor(pane)
+        space = pane.get("space") or NATIVE_SPACE
+        query_anchor = anchor
+        if space != NATIVE_SPACE and self.wb.case.assets is not None:
+            mapped = transform_view_points(self.wb.case, [anchor], space)
+            if mapped and mapped[0] is not None:
+                query_anchor = mapped[0]
+        try:
+            u_clamped = min(max(float(u), 0.0), 1.0)
+            v_clamped = min(max(float(v), 0.0), 1.0)
+            next_xyz = renderer.point_from_slice(label, query_anchor, u_clamped, v_clamped)
+            if space != NATIVE_SPACE and self.wb.case.assets is not None:
+                pane["u"] = u_clamped
+                pane["v"] = v_clamped
+                self._render_2d_pane(pane)
+                self._sync_pane_state()
+                return
+        except ValueError as exc:
+            self.state.mv_status = f"切片定位失败：{exc}"
+            return
+        self._propagate_cursor(pane, next_xyz)
+
+    def wheel_2d(self, pane_id, delta):
+        pane = self._pane(pane_id)
+        if pane is None or pane["mode"] == "3d":
+            return
+        renderer = self._renderer_for_pane(pane)
+        if renderer is None:
+            return
+        step = 1 if int(delta) > 0 else -1
+        ortho_label, du, dv = WHEEL_STEP_ORTHO.get(pane["mode"], ("矢状", 0, -1))
+        anchor = self._pane_cursor(pane)
+        try:
+            next_xyz = renderer.step_on_slice(ortho_label, anchor, du * step, dv * step)
+        except ValueError:
+            return
+        self._propagate_cursor(pane, next_xyz)
+
+    def click_3d(self, pane_id, event):
+        pane = self._pane(pane_id)
+        if pane is None or pane["mode"] != "3d" or not isinstance(event, dict):
+            return
+        world = event.get("worldPosition")
+        if not world or len(world) != 3:
+            return
+        try:
+            pt = np.asarray(world, dtype=float)
+            if not np.isfinite(pt).all():
+                return
+        except (TypeError, ValueError):
+            return
+        scene = self.scenes[pane["id"]]
+        rid = event.get("remoteId")
+        layer_id = scene.pick_names.get(rid)
+        if layer_id is not None:
+            src_mesh = self.wb.scene.pick_layers.get(layer_id)
+            if src_mesh is None and layer_id in self.wb.cortical_layers:
+                src_mesh = self.wb.cortical_layers[layer_id].mesh
+            if src_mesh is not None and src_mesh.n_cells > 0:
+                _, snapped = src_mesh.find_closest_cell(pt, return_closest_point=True)
+                pt = np.asarray(snapped, dtype=float)
+        self._propagate_cursor(pane, tuple(float(v) for v in pt))
+        self.state.mv_status = f"3D 定位点：{self._fmt_xyz(pt)}（已同步所有联动窗口）。"
+
+    def focus_selected_contact(self):
+        contact = self.wb.placement.contact(self.wb.placement.selected)
+        if contact.xyz_mm is None:
+            self.state.mv_status = f"当前触点 {contact.name} 尚未定位。"
+            return
+        xyz = tuple(float(v) for v in contact.xyz_mm)
+        self.linked_xyz = xyz
+        for pane in self.panes:
+            if pane["linked"]:
+                self._pane_cursors[pane["id"]] = xyz
+                self._render_pane(pane, update_view=True)
+        self._sync_pane_state()
+        self.state.mv_status = f"已聚焦当前触点 {contact.name}（{self._fmt_xyz(xyz)}）。"
+
+    def sync_electrodes_now(self):
+        self.activated = True
+        for pane in self.panes:
+            if pane["mode"] == "3d":
+                self._render_3d_pane(pane, update_view=True)
+            else:
+                self._render_2d_pane(pane)
+        self._sync_pane_state()
+        self.state.mv_status = "已同步主工作台最新电极与图层状态。"
+
+
+def build_multiview_ui(wb):
+    mv = wb.multiview
+    wb.server.controller.trigger("ecoloc_mv_init")(mv.init_multiview)
+    wb.server.controller.trigger("ecoloc_mv_click_2d")(mv.click_2d)
+    wb.server.controller.trigger("ecoloc_mv_wheel_2d")(mv.wheel_2d)
+    wb.server.controller.trigger("ecoloc_mv_click_3d")(mv.click_3d)
+    wb.server.controller.trigger("ecoloc_mv_toggle_layer")(mv.toggle_pane_layer)
+    wb.server.controller.trigger("ecoloc_mv_toggle_wireframe")(mv.toggle_pane_layer_wireframe)
+    wb.server.controller.trigger("ecoloc_mv_toggle_link")(mv.toggle_pane_link)
+    wb.server.controller.trigger("ecoloc_mv_toggle_overlay")(mv.toggle_pane_overlay)
+    wb.server.controller.trigger("ecoloc_mv_set_option")(mv.set_pane_option)
+    wb.server.controller.trigger("ecoloc_mv_camera_preset")(mv.apply_pane_camera_preset)
+
+    with DivLayout(wb.server, template_name="multiview"):
+        client.Style(Path(__file__).with_name("workbench.css").read_text(encoding="utf-8"))
+        client.Script(
+            "(() => {"
+            "  let mvSyncingCam = false;"
+            "  let mvCamTimer = null;"
+            "  let mvDragPane = null;"
+            "  const mvGetView = (id, refsA, refsB) => {"
+            "    const key = 'mv_view_' + id;"
+            "    const a = refsA && refsA[key];"
+            "    if (a && typeof a.getCamera === 'function') return a;"
+            "    const b = refsB && refsB[key];"
+            "    if (b && typeof b.getCamera === 'function') return b;"
+            "    if (Array.isArray(a) && a[0] && typeof a[0].getCamera === 'function') return a[0];"
+            "    if (Array.isArray(b) && b[0] && typeof b[0].getCamera === 'function') return b[0];"
+            "    return null;"
+            "  };"
+            "  const mvCloneCam = (cam) => {"
+            "    if (!cam || !Array.isArray(cam.position) || !Array.isArray(cam.focalPoint)) return null;"
+            "    const out = {"
+            "      position: cam.position.slice(0, 3),"
+            "      focalPoint: cam.focalPoint.slice(0, 3),"
+            "      viewUp: Array.isArray(cam.viewUp) ? cam.viewUp.slice(0, 3) : [0, 0, 1],"
+            "      parallelProjection: Boolean(cam.parallelProjection),"
+            "    };"
+            "    if (Number.isFinite(cam.parallelScale)) out.parallelScale = cam.parallelScale;"
+            "    if (Number.isFinite(cam.viewAngle)) out.viewAngle = cam.viewAngle;"
+            "    if (Array.isArray(cam.centerOfRotation)) out.centerOfRotation = cam.centerOfRotation.slice(0, 3);"
+            "    return out;"
+            "  };"
+            "  const mvReadCam = (view) => {"
+            "    try {"
+            "      if (!view || typeof view.getCamera !== 'function') return null;"
+            "      return mvCloneCam(view.getCamera());"
+            "    } catch (_) { return null; }"
+            "  };"
+            "  const mvWriteCam = (view, cam) => {"
+            "    try {"
+            "      if (!view || typeof view.setCamera !== 'function' || !cam) return;"
+            "      view.setCamera(mvCloneCam(cam));"
+            "    } catch (_) {}"
+            "  };"
+            "  window.__ecolocMvSync3DCameras = (srcId, refsA, refsB, panes) => {"
+            "    if (mvSyncingCam || !Array.isArray(panes)) return;"
+            "    const srcPane = panes.find((p) => p.id === srcId);"
+            "    if (!srcPane || !srcPane.linked || srcPane.mode !== '3d') return;"
+            "    const cam = mvReadCam(mvGetView(srcId, refsA, refsB));"
+            "    if (!cam) return;"
+            "    mvSyncingCam = true;"
+            "    try {"
+            "      for (const p of panes) {"
+            "        if (p.id === srcId || !p.linked || p.mode !== '3d') continue;"
+            "        mvWriteCam(mvGetView(p.id, refsA, refsB), cam);"
+            "      }"
+            "    } finally { mvSyncingCam = false; }"
+            "  };"
+            "  window.__ecolocMvAlignToLeader = (targetId, refsA, refsB, panes) => {"
+            "    if (!Array.isArray(panes)) return;"
+            "    setTimeout(() => {"
+            "      const leader = panes.find((p) => p.id !== targetId && p.linked && p.mode === '3d');"
+            "      if (!leader) return;"
+            "      const cam = mvReadCam(mvGetView(leader.id, refsA, refsB));"
+            "      if (!cam) return;"
+            "      mvSyncingCam = true;"
+            "      try { mvWriteCam(mvGetView(targetId, refsA, refsB), cam); }"
+            "      finally { mvSyncingCam = false; }"
+            "    }, 60);"
+            "  };"
+            "  window.__ecolocMvScheduleCamSync = (srcId, refsA, refsB, panes) => {"
+            "    if (mvSyncingCam || mvCamTimer) return;"
+            "    mvCamTimer = requestAnimationFrame(() => {"
+            "      mvCamTimer = null;"
+            "      window.__ecolocMvSync3DCameras(srcId, refsA, refsB, panes);"
+            "    });"
+            "  };"
+            "  window.__ecolocMv2DContainBox = (img) => {"
+            "    if (!img) return null;"
+            "    const rect = img.getBoundingClientRect();"
+            "    if (!(rect.width > 1 && rect.height > 1)) return null;"
+            "    const nw = Number(img.naturalWidth || 0);"
+            "    const nh = Number(img.naturalHeight || 0);"
+            "    let ox = 0, oy = 0, dw = rect.width, dh = rect.height;"
+            "    if (nw > 0 && nh > 0) {"
+            "      const scale = Math.min(rect.width / nw, rect.height / nh);"
+            "      dw = nw * scale;"
+            "      dh = nh * scale;"
+            "      ox = (rect.width - dw) / 2;"
+            "      oy = (rect.height - dh) / 2;"
+            "    }"
+            "    return { rect, ox, oy, dw, dh };"
+            "  };"
+            "  window.__ecolocMvLayout2D = (img) => {"
+            "    const box = window.__ecolocMv2DContainBox(img);"
+            "    if (!box) return;"
+            "    const frame = img.closest ? img.closest('.mv-2d-frame') : img.parentElement;"
+            "    const overlay = frame && frame.querySelector ? frame.querySelector('.mv-2d-crosshair-box') : null;"
+            "    if (!overlay) return;"
+            "    overlay.style.left = box.ox + 'px';"
+            "    overlay.style.top = box.oy + 'px';"
+            "    overlay.style.width = box.dw + 'px';"
+            "    overlay.style.height = box.dh + 'px';"
+            "  };"
+            "  const mvRelayoutAll2D = () => {"
+            "    document.querySelectorAll('.mv-2d-img').forEach((img) => window.__ecolocMvLayout2D(img));"
+            "  };"
+            "  window.addEventListener('resize', () => requestAnimationFrame(mvRelayoutAll2D));"
+            "  if (typeof ResizeObserver !== 'undefined') {"
+            "    const mvRo = new ResizeObserver(() => requestAnimationFrame(mvRelayoutAll2D));"
+            "    const attachRo = () => {"
+            "      const grid = document.getElementById('mv-grid');"
+            "      if (grid) { mvRo.observe(grid); mvRelayoutAll2D(); }"
+            "      else setTimeout(attachRo, 120);"
+            "    };"
+            "    attachRo();"
+            "  }"
+            "  window.__ecolocMv2DUV = (el, clientX, clientY) => {"
+            "    const img = el && el.querySelector ? el.querySelector('.mv-2d-img') : null;"
+            "    const box = window.__ecolocMv2DContainBox(img);"
+            "    if (!box || !(box.dw > 1 && box.dh > 1)) return null;"
+            "    const u = Math.min(1, Math.max(0, (clientX - (box.rect.left + box.ox)) / box.dw));"
+            "    const v = Math.min(1, Math.max(0, (clientY - (box.rect.top + box.oy)) / box.dh));"
+            "    return [u, v];"
+            "  };"
+            "  window.__ecolocMv2DPointerDown = (e, paneId, triggerFn) => {"
+            "    if (!e || e.button !== 0) return;"
+            "    const img = e.currentTarget && e.currentTarget.querySelector ? e.currentTarget.querySelector('.mv-2d-img') : null;"
+            "    if (img) window.__ecolocMvLayout2D(img);"
+            "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
+            "    if (!uv) return;"
+            "    e.preventDefault();"
+            "    mvDragPane = { id: paneId, el: e.currentTarget, trigger: triggerFn, last: performance.now() };"
+            "    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}"
+            "    triggerFn('ecoloc_mv_click_2d', [paneId, uv[0], uv[1]]);"
+            "  };"
+            "  window.__ecolocMv2DPointerMove = (e, paneId, triggerFn) => {"
+            "    if (!mvDragPane || mvDragPane.id !== paneId) return;"
+            "    const now = performance.now();"
+            "    if (now - mvDragPane.last < 48) return;"
+            "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
+            "    if (!uv) return;"
+            "    mvDragPane.last = now;"
+            "    triggerFn('ecoloc_mv_click_2d', [paneId, uv[0], uv[1]]);"
+            "  };"
+            "  window.__ecolocMv2DPointerUp = (e, paneId, triggerFn) => {"
+            "    if (!mvDragPane || mvDragPane.id !== paneId) return;"
+            "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
+            "    mvDragPane = null;"
+            "    if (uv) triggerFn('ecoloc_mv_click_2d', [paneId, uv[0], uv[1]]);"
+            "  };"
+            "  window.__ecolocMv2DWheel = (e, paneId, triggerFn) => {"
+            "    if (!e) return;"
+            "    e.preventDefault();"
+            "    const dir = e.deltaY < 0 ? 1 : -1;"
+            "    triggerFn('ecoloc_mv_wheel_2d', [paneId, dir]);"
+            "  };"
+            "})();"
+        )
+        with html.Div(classes="mv-app", id="multiview-app"):
+            with html.Header(classes="topbar mv-topbar"):
+                with html.Div(classes="wordmark"):
+                    with html.Span(classes="logo", raw_attrs=['aria-hidden="true"']):
+                        for _ in range(4):
+                            html.I()
+                    html.Span("ECoLoc · 多窗口预览")
+                    html.Span(wb.case.label, classes="demo-label")
+                    html.Span("联动光标 RAS+ {{ mv_linked_cursor_text }}", classes="summary-chip mono", id="mv-cursor-readout")
+                with html.Div(classes="topbar-actions"):
+                    html.Button(
+                        "+ 添加 3D 窗口", id="mv-add-3d", type="button", classes="primary-soft",
+                        disabled=("mv_panes.length >= mv_max_panes",),
+                        click=(mv.add_pane, "['3d']"),
+                    )
+                    if wb.case.reference_image is not None:
+                        html.Button(
+                            "+ 添加 2D 切面", id="mv-add-2d", type="button", classes="quiet",
+                            disabled=("mv_panes.length >= mv_max_panes",),
+                            click=(mv.add_pane, "['axial']"),
+                        )
+                        html.Button(
+                            "四视图 (3D+三切面)", id="mv-preset-quad", type="button", classes="quiet",
+                            click=(mv.apply_preset, "['quad']"),
+                        )
+                    html.Button(
+                        "双 3D 对比", id="mv-preset-dual3d", type="button", classes="quiet",
+                        click=(mv.apply_preset, "['dual3d']"),
+                    )
+                    html.Button(
+                        "六视图 (2×3)", id="mv-preset-six", type="button", classes="quiet",
+                        click=(mv.apply_preset, "['six']"),
+                    )
+                    html.Button(
+                        "聚焦当前触点", id="mv-focus-contact", type="button", classes="quiet",
+                        click=mv.focus_selected_contact,
+                    )
+                    html.Button(
+                        "同步最新电极", id="mv-sync-electrodes", type="button", classes="quiet",
+                        click=mv.sync_electrodes_now,
+                    )
+                    html.A("主工作台", href="/", classes="quiet", id="mv-back-main")
+
+            with html.Main(
+                classes="mv-grid",
+                id="mv-grid",
+                v_bind_class=("'mv-count-' + mv_panes.length",),
+            ):
+                for pid in range(MAX_PANES):
+                    pane_expr = f"(mv_panes.find(p => p.id === {pid}) || {{}})"
+                    with html.Section(
+                        classes="mv-pane panel",
+                        id=f"mv-pane-{pid}",
+                        v_if=(f"mv_pane_active_{pid}",),
+                        v_bind_class=(f"mv_pane_linked_{pid} ? 'is-linked' : 'is-unlinked'",),
+                    ):
+                        with html.Div(classes="mv-pane-head"):
+                            with html.Div(classes="mv-pane-head-left"):
+                                html.Span(f"#{pid + 1}", classes="mv-pane-idx mono")
+                                with html.Select(
+                                    id=f"mv-mode-{pid}",
+                                    classes="mv-mode-select",
+                                    raw_attrs=[f':value="mv_pane_mode_{pid}"'],
+                                    change=(mv.set_pane_mode, f"[{pid}, $event.target.value]"),
+                                ):
+                                    html.Option("3D 视图", value="3d")
+                                    if wb.case.reference_image is not None:
+                                        html.Option("2D 矢状 (X)", value="sagittal")
+                                        html.Option("2D 冠状 (Y)", value="coronal")
+                                        html.Option("2D 轴向 (Z)", value="axial")
+                                with html.Details(classes="mv-layer-menu", id=f"mv-layers-{pid}"):
+                                    html.Summary("图层设置", classes="mv-layer-trigger")
+                                    with html.Div(classes="mv-layer-popover"):
+                                        with html.Div(v_if=(f"mv_pane_mode_{pid} === '3d'",), classes="mv-layer-section"):
+                                            html.Span("三维图层显示与线框", classes="mv-popover-title")
+                                            with html.Div(classes="mv-layer-list"):
+                                                with html.Div(
+                                                    v_for="layer in layers",
+                                                    key=("layer.id",),
+                                                    classes="mv-layer-item",
+                                                ):
+                                                    with html.Label(classes="mv-check-row mv-layer-check"):
+                                                        html.Input(
+                                                            type="checkbox",
+                                                            checked=(f"({pane_expr}.visible_layers || []).includes(layer.id)",),
+                                                            raw_attrs=[
+                                                                f'@change="trigger(\'ecoloc_mv_toggle_layer\', [{pid}, layer.id, $event.target.checked])"',
+                                                            ],
+                                                        )
+                                                        html.Span("{{ layer.label }}")
+                                                    html.Button(
+                                                        "线框",
+                                                        type="button",
+                                                        v_if=("!layer.is_volume",),
+                                                        classes="mv-wire-btn",
+                                                        v_bind_class=(
+                                                            f"({pane_expr}.wireframe_layers || []).includes(layer.id) ? 'active' : ''",
+                                                        ),
+                                                        raw_attrs=[
+                                                            f':aria-pressed="({pane_expr}.wireframe_layers || []).includes(layer.id)"',
+                                                            f'@click.stop="trigger(\'ecoloc_mv_toggle_wireframe\', [{pid}, layer.id])"',
+                                                        ],
+                                                        title="独立切换该图层在本窗口的线框显示",
+                                                    )
+                                            with html.Div(classes="mv-layer-divider"):
+                                                html.Span("叠加与辅助", classes="mv-popover-title")
+                                                with html.Label(classes="mv-check-row", v_if=("parcellation_available",)):
+                                                    html.Input(
+                                                        type="checkbox",
+                                                        checked=(f"Boolean({pane_expr}.show_parcellation)",),
+                                                        raw_attrs=[
+                                                            f'@change="trigger(\'ecoloc_mv_set_option\', [{pid}, \'show_parcellation\', $event.target.checked])"',
+                                                        ],
+                                                    )
+                                                    html.Span("皮层脑区着色 (.annot)")
+                                                with html.Label(classes="mv-check-row"):
+                                                    html.Input(
+                                                        type="checkbox",
+                                                        checked=(f"Boolean({pane_expr}.show_electrodes)",),
+                                                        raw_attrs=[
+                                                            f'@change="trigger(\'ecoloc_mv_set_option\', [{pid}, \'show_electrodes\', $event.target.checked])"',
+                                                        ],
+                                                    )
+                                                    html.Span("ECoG 电极与触点")
+                                                with html.Label(classes="mv-check-row"):
+                                                    html.Input(
+                                                        type="checkbox",
+                                                        checked=(f"Boolean({pane_expr}.show_cursor)",),
+                                                        raw_attrs=[
+                                                            f'@change="trigger(\'ecoloc_mv_set_option\', [{pid}, \'show_cursor\', $event.target.checked])"',
+                                                        ],
+                                                    )
+                                                    html.Span("联动光标小球体")
+                                            if wb.has_t1_3d:
+                                                with html.Div(classes="mv-layer-divider"):
+                                                    html.Span("三维 T1 切面", classes="mv-popover-title")
+                                                    with html.Div(classes="mv-t1-row"):
+                                                        for axis, axis_lbl in ((0, "矢状 X"), (1, "冠状 Y"), (2, "轴向 Z")):
+                                                            with html.Label(classes="mv-check-row"):
+                                                                html.Input(
+                                                                    type="checkbox",
+                                                                    checked=(f"Boolean({pane_expr}.t1_slice_{axis})",),
+                                                                    raw_attrs=[
+                                                                        f'@change="trigger(\'ecoloc_mv_set_option\', [{pid}, \'t1_slice_{axis}\', $event.target.checked])"',
+                                                                    ],
+                                                                )
+                                                                html.Span(axis_lbl)
+                                            with html.Div(classes="mv-layer-divider"):
+                                                html.Span("视角快捷预设", classes="mv-popover-title")
+                                                with html.Div(classes="mv-cam-row"):
+                                                    for preset in CAMERA_PRESETS:
+                                                        html.Button(
+                                                            preset["code"],
+                                                            type="button",
+                                                            classes="mv-mini-btn",
+                                                            title=preset["name"],
+                                                            raw_attrs=[
+                                                                f'@click="trigger(\'ecoloc_mv_camera_preset\', [{pid}, \'{preset["id"]}\'])"',
+                                                            ],
+                                                        )
+                                                    html.Button(
+                                                        "重置",
+                                                        type="button",
+                                                        classes="mv-mini-btn",
+                                                        raw_attrs=[
+                                                            f'@click="trigger(\'ecoloc_mv_camera_preset\', [{pid}, \'reset\'])"',
+                                                        ],
+                                                    )
+                                        with html.Div(v_else=True, classes="mv-layer-section"):
+                                            html.Span("二维切面图层", classes="mv-popover-title")
+                                            with html.Label(classes="compact-field", v_if=("slice_modalities.length",)):
+                                                html.Span("影像模态")
+                                                with html.Select(
+                                                    raw_attrs=[
+                                                        f':value="{pane_expr}.modality || \'reference\'"',
+                                                        f'@change="trigger(\'ecoloc_mv_set_option\', [{pid}, \'modality\', $event.target.value])"',
+                                                    ],
+                                                ):
+                                                    html.Option(
+                                                        "{{ mod.label }}",
+                                                        v_for="mod in slice_modalities",
+                                                        key=("mod.id",), value=("mod.id",),
+                                                    )
+                                            with html.Label(classes="compact-field", v_if=("slice_spaces.length > 1",)):
+                                                html.Span("坐标空间")
+                                                with html.Select(
+                                                    raw_attrs=[
+                                                        f':value="{pane_expr}.space || \'native_space\'"',
+                                                        f'@change="trigger(\'ecoloc_mv_set_option\', [{pid}, \'space\', $event.target.value])"',
+                                                    ],
+                                                ):
+                                                    html.Option(
+                                                        "{{ sp.label }}",
+                                                        v_for="sp in slice_spaces",
+                                                        key=("sp.id",), value=("sp.id",),
+                                                    )
+                                            with html.Div(classes="mv-layer-divider", v_if=("slice_overlay_options.length",)):
+                                                html.Span("叠加掩膜", classes="mv-popover-title")
+                                                with html.Div(classes="mv-layer-list"):
+                                                    with html.Label(
+                                                        v_for="ov in slice_overlay_options",
+                                                        key=("ov.id",),
+                                                        classes="mv-check-row",
+                                                    ):
+                                                        html.Input(
+                                                            type="checkbox",
+                                                            checked=(f"({pane_expr}.overlays || []).includes(ov.id)",),
+                                                            raw_attrs=[
+                                                                f'@change="trigger(\'ecoloc_mv_toggle_overlay\', [{pid}, ov.id, $event.target.checked])"',
+                                                            ],
+                                                        )
+                                                        html.Span("{{ ov.label }}")
+                            with html.Div(classes="mv-pane-head-right"):
+                                html.Button(
+                                    f"{{{{ mv_pane_linked_{pid} ? '🔗 联动' : '独立' }}}}",
+                                    id=f"mv-link-{pid}",
+                                    type="button",
+                                    classes="mv-link-btn",
+                                    v_bind_class=(f"mv_pane_linked_{pid} ? 'is-linked' : ''",),
+                                    raw_attrs=[
+                                        f':aria-pressed="mv_pane_linked_{pid}"',
+                                        f'@click="(!mv_pane_linked_{pid} && mv_pane_mode_{pid} === \'3d\' && window.__ecolocMvAlignToLeader({pid}, trame.refs, $refs, mv_panes)); trigger(\'ecoloc_mv_toggle_link\', [{pid}])"',
+                                    ],
+                                    title="开启后与其他已联动窗口同步 3D 视角与 2D↔3D 光标坐标",
+                                )
+                                html.Button(
+                                    "×",
+                                    id=f"mv-close-{pid}",
+                                    type="button",
+                                    classes="mv-close-btn",
+                                    v_if=("mv_panes.length > 1",),
+                                    title="关闭此窗口",
+                                    click=(mv.remove_pane, f"[{pid}]"),
+                                )
+
+                        with html.Div(
+                            classes="mv-pane-body mv-stage-3d",
+                            v_show=(f"mv_pane_mode_{pid} === '3d'",),
+                            raw_attrs=[
+                                f'@pointermove="$event.buttons && window.__ecolocMvScheduleCamSync({pid}, trame.refs, $refs, mv_panes)"',
+                                f'@pointerup="window.__ecolocMvSync3DCameras({pid}, trame.refs, $refs, mv_panes)"',
+                                f'@wheel="window.__ecolocMvScheduleCamSync({pid}, trame.refs, $refs, mv_panes)"',
+                            ],
+                        ):
+                            mv.scenes[pid].view = vtk.VtkLocalView(
+                                mv.scenes[pid].plotter.render_window,
+                                ref=f"mv_view_{pid}",
+                                picking_modes=("mv_pick_modes", ["click"]),
+                                interactor_events=("mv_interactor_events", ["Animation", "Interaction", "MouseWheel", "EndAnimation"]),
+                                Animation=f"window.__ecolocMvScheduleCamSync({pid}, trame.refs, $refs, mv_panes)",
+                                Interaction=f"window.__ecolocMvScheduleCamSync({pid}, trame.refs, $refs, mv_panes)",
+                                MouseWheel=f"window.__ecolocMvScheduleCamSync({pid}, trame.refs, $refs, mv_panes)",
+                                EndAnimation=f"window.__ecolocMvSync3DCameras({pid}, trame.refs, $refs, mv_panes)",
+                                click=(mv.click_3d, f"[{pid}, $event]"),
+                            )
+                            html.Span(
+                                f"{{{{ mv_pane_cursor_{pid} }}}}",
+                                classes="mv-pane-hud mono",
+                            )
+                        with html.Div(
+                            classes="mv-pane-body mv-stage-2d",
+                            v_show=(f"mv_pane_mode_{pid} !== '3d'",),
+                            raw_attrs=[
+                                f'@pointerdown="window.__ecolocMv2DPointerDown($event, {pid}, trigger)"',
+                                f'@pointermove="window.__ecolocMv2DPointerMove($event, {pid}, trigger)"',
+                                f'@pointerup="window.__ecolocMv2DPointerUp($event, {pid}, trigger)"',
+                                f'@wheel.prevent="window.__ecolocMv2DWheel($event, {pid}, trigger)"',
+                            ],
+                        ):
+                            with html.Div(classes="mv-2d-frame", v_if=(f"mv_img_{pid}",)):
+                                html.Img(
+                                    src=(f"mv_img_{pid}",),
+                                    alt=f"窗口 {pid + 1} 切面",
+                                    classes="mv-2d-img",
+                                    draggable="false",
+                                    raw_attrs=['@load="window.__ecolocMvLayout2D($event.target)"'],
+                                )
+                                with html.Div(classes="mv-2d-crosshair-box"):
+                                    with html.Div(
+                                        classes="mv-2d-crosshair",
+                                        style=(
+                                            f"{{ left: (mv_pane_u_{pid} * 100) + '%', "
+                                            f"top: (mv_pane_v_{pid} * 100) + '%' }}",
+                                        ),
+                                    ):
+                                        html.Span(classes="mv-cross-h")
+                                        html.Span(classes="mv-cross-v")
+                            html.Span(
+                                f"{{{{ mv_pane_cursor_{pid} }}}}",
+                                classes="mv-pane-hud mono",
+                            )
+                            html.Button(
+                                "载入切片预览",
+                                type="button",
+                                classes="primary-soft mv-init-btn",
+                                v_if=(f"!mv_img_{pid}",),
+                                click=mv.init_multiview,
+                            )
+
+            with html.Footer(classes="statusbar mv-statusbar"):
+                with html.Div(classes="status"):
+                    html.Span(classes="status-dot", raw_attrs=['aria-hidden="true"'])
+                    html.Span("{{ mv_status }}")
+                html.Span(
+                    "提示：2D 切面支持拖拽十字光标与滚轮翻层；3D 窗口点击皮层表面同步定位 2D 切面。",
+                    classes="field-label",
+                )
+        # Automatically initialize multiview panes once Vue mounts the template
+        client.ClientTriggers(mounted="trigger('ecoloc_mv_init')")
+
+
+def build_power_ui(wb):
+    """Dedicated new-tab page (`/?ui=power`) for Spatial & Real-Time Power Analysis."""
+    from .views import build_analysis_controls, build_replay_controls
+
+    with DivLayout(wb.server, template_name="power"):
+        client.Style(Path(__file__).with_name("workbench.css").read_text(encoding="utf-8"))
+        with html.Div(classes="power-app", id="power-analysis-app"):
+            with html.Header(classes="topbar"):
+                with html.Div(classes="wordmark"):
+                    with html.Span(classes="logo", raw_attrs=['aria-hidden="true"']):
+                        for _ in range(4):
+                            html.I()
+                    html.Span("ECoLoc · 实时功率分析")
+                    html.Span(wb.case.label, classes="demo-label")
+                    html.Span(wb.case.case_id + " / {{ active_placement }}", classes="mono header-id")
+                with html.Div(classes="topbar-actions"):
+                    html.A("多窗口预览 ↗", href="/?ui=multiview", target="_blank", rel="noopener", classes="quiet")
+                    html.A("返回主工作台", href="/", classes="primary-soft", id="power-back-main")
+            with html.Main(classes="power-shell"):
+                with html.Section(classes="panel power-hero-card"):
+                    with html.Div(classes="panel-head"):
+                        html.H2("空间距离与实时功率分析工作区")
+                        html.Span("{{ review_progress }}", classes="summary-chip mono")
+                    with html.Div(classes="power-hero-body"):
+                        html.P(
+                            "本页面为独立的实时功率分析与空间统计标签页（与主工作台电极定位实时共享状态）。"
+                            "下方保留现有掩膜距离、频段功率散点与原始信号回放功能，后续可按需求扩展实时频谱与通道流视图。",
+                            classes="field-label",
+                        )
+                with html.Section(classes="panel analysis-panel", raw_attrs=['aria-label="空间与功率分析"']):
+                    with html.Div(classes="panel-head"):
+                        html.H2("空间距离与频段功率分析")
+                    with html.Div(classes="tab-pane"):
+                        build_analysis_controls(wb)
+                if wb.recording is not None:
+                    with html.Section(classes="panel analysis-panel", raw_attrs=['aria-label="原始信号回放"']):
+                        with html.Div(classes="panel-head"):
+                            html.H2("原始信号回放与频谱窗口")
+                        with html.Div(classes="tab-pane"):
+                            build_replay_controls(wb)
+            with html.Footer(classes="statusbar"):
+                with html.Div(classes="status", role="status", v_bind_class=("message_kind",)):
+                    html.Span(classes="status-dot", raw_attrs=['aria-hidden="true"'])
+                    html.Span("{{ message }}")
+                with html.Div(classes="download-area", v_if=("downloads.length",)):
+                    html.A("{{ file.name }}", v_for="file in downloads", key=("file.name",),
+                           href=("file.url",), download=("file.name",))

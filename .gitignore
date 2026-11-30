@@ -1,0 +1,21 @@
+/.pixi/
+/.ecoloc/
+**/.ecoloc/runtime.json
+**/.pipeline/runtime.json
+/samples/
+/ecoloc-models/
+/input/
+/output/
+/license.txt
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.log
+.DS_Store
+Thumbs.db
+
+# Local-only documentation, planning files, and tests
+/docs/
+/ECoLoc-*.html
+/AGENTS.md
+/tests/

@@ -1,0 +1,2722 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{page_title}}</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body data-active-module="{{active_module}}">
+  <header class="topbar">
+    <div class="wordmark">
+      <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+      <span>ECoLoc</span>
+    </div>
+    <nav class="module-nav" aria-label="核心模块">
+      <a href="/preprocess" id="nav-preprocess" class="{{nav_preprocess_class}}"{{nav_preprocess_current}}>影像预处理</a>
+      <a href="/localize" id="nav-localize" class="{{nav_localize_class}}"{{nav_localize_current}}>电极定位<span class="nav-count mono">{{saved_cases_count}}</span></a>
+    </nav>
+    <div class="header-meta">
+      <span class="demo-label">本机离线</span>
+    </div>
+  </header>
+
+  <main class="shell module-shell">
+    <!-- ── Module 1: Preprocessing (/preprocess, /) ───────────────────── -->
+    <div id="module-preprocess" class="module-view"{{preprocess_hidden}}>
+      <section class="panel import-panel" id="guided-preprocess-section" aria-labelledby="guided-preprocess-title">
+        <div class="mode-switch-bar">
+          <div class="section-title-group">
+            <h2 id="guided-preprocess-title">影像预处理</h2>
+            <span class="field-label">按患者文件夹 + 通配符匹配序列 → 统计患者数与缺失项 → 一键开始处理</span>
+          </div>
+          <div class="batch-quick-actions">
+            <div class="mode-tabs" role="tablist" aria-label="处理模式">
+              <button class="mode-tab-btn active" id="mode-tab-batch" type="button" role="tab" aria-selected="true">批量患者</button>
+              <button class="mode-tab-btn" id="mode-tab-single" type="button" role="tab" aria-selected="false">单个患者</button>
+            </div>
+            <button class="quiet" id="guided-runtime-cfg-btn" type="button" aria-expanded="false">环境配置</button>
+            <button class="quiet" id="guided-refresh-caps-btn" type="button">刷新环境</button>
+          </div>
+        </div>
+
+        <div class="guided-caps-bar" id="guided-caps-bar">
+          <div id="guided-caps-list" class="pipeline-steps-grid">
+            <span class="field-label">正在检查运行环境…</span>
+          </div>
+          <p id="guided-caps-warning" class="import-feedback import-error" role="status" hidden></p>
+          <div id="runtime-config-panel" class="runtime-config-panel" hidden>
+            <div class="runtime-diag-section">
+              <div class="runtime-subhead">
+                <strong>执行环境与能力诊断</strong>
+                <span class="field-label">点击上方任意能力标签可展开/收起；优先级：环境变量 &gt; 本机配置 &gt; 约定目录</span>
+              </div>
+              <div id="runtime-diag-list" class="runtime-diag-grid"></div>
+            </div>
+            <form id="runtime-config-form" class="runtime-config-form" novalidate>
+              <div class="runtime-subhead">
+                <strong>本机运行配置（持久化至 <code id="rt-config-path">.ecoloc/runtime.json</code>）</strong>
+                <span class="field-label">留空清除本机保存项；若当前终端设置了同名环境变量，将以环境变量优先</span>
+              </div>
+              <div class="runtime-fields-grid">
+                <label class="field-box">
+                  <strong>FreeSurfer 镜像 (.simg / .sif) <span class="rt-source-tag" id="rt-src-freesurfer_sif"></span></strong>
+                  <input id="rt-freesurfer-sif" class="mono" type="text" placeholder="例如 D:\containers\freesurfer-8.2.0.simg" autocomplete="off">
+                </label>
+                <label class="field-box">
+                  <strong>FreeSurfer 许可证 (license.txt) <span class="rt-source-tag" id="rt-src-fs_license"></span></strong>
+                  <input id="rt-fs-license" class="mono" type="text" placeholder="例如 D:\freesurfer\license.txt" autocomplete="off">
+                </label>
+                <label class="field-box">
+                  <strong>容器内 FREESURFER_HOME <span class="rt-source-tag" id="rt-src-sif_freesurfer_home"></span></strong>
+                  <input id="rt-fs-home" class="mono" type="text" placeholder="/opt/freesurfer-8.2.0" autocomplete="off">
+                </label>
+                <label class="field-box">
+                  <strong>外部模型目录 (ecoloc-models) <span class="rt-source-tag" id="rt-src-models_dir"></span></strong>
+                  <input id="rt-models-dir" class="mono" type="text" placeholder="留空默认仓库根目录 ecoloc-models" autocomplete="off">
+                </label>
+                <label class="field-box">
+                  <strong>FSL 镜像 (.sif，可选) <span class="rt-source-tag" id="rt-src-fsl_sif"></span></strong>
+                  <input id="rt-fsl-sif" class="mono" type="text" placeholder="可选，留空默认使用 ecoloc-tools SimpleITK" autocomplete="off">
+                </label>
+                <label class="field-box">
+                  <strong>MNI 1 mm 模板 (.nii.gz，可选) <span class="rt-source-tag" id="rt-src-mni_template"></span></strong>
+                  <input id="rt-mni-template" class="mono" type="text" placeholder="可选，留空自动探测 templates/ 或使用 ECOLOC_MNI_TEMPLATE" autocomplete="off">
+                </label>
+              </div>
+              <div class="runtime-form-actions">
+                <span id="runtime-config-feedback" class="import-feedback" role="status" aria-live="polite"></span>
+                <button class="primary" id="rt-save-btn" type="submit">保存并重新检测</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="wc-path-row">
+          <label class="field-box">
+            <strong id="wc-path-label">批量患者根目录 <span>每个患者一个子文件夹，如 D:\data\cohort\sub-01\</span></strong>
+            <input id="wc-path-input" type="text" placeholder="例如 D:\data\cohort（每个子文件夹为一位患者）" autocomplete="off">
+          </label>
+          <button class="primary import-primary" id="wc-scan-btn" type="button">扫描并统计</button>
+        </div>
+
+        <label class="field-box">
+          <strong id="wc-output-dir-label">结果输出目录 <span>可选，留空默认输出至本机工作区；指定后按 sub-&lt;患者&gt;/ecoloc/ 结构输出队列结果</span></strong>
+          <input id="wc-output-dir-input" type="text" placeholder="例如 D:\data\cohort_output（留空默认 .ecoloc\imports，不存在将自动创建）" autocomplete="off">
+        </label>
+
+        <div class="wildcard-grid" aria-label="序列通配符匹配规则">
+          <label class="field-box">
+            <strong>T1 通配符</strong>
+            <input id="wc-pat-t1" class="mono" type="text" value="*T1*.nii.gz" placeholder="*T1*.nii.gz" autocomplete="off">
+          </label>
+          <label class="field-box">
+            <strong>T1ce 通配符</strong>
+            <input id="wc-pat-t1ce" class="mono" type="text" value="*T1ce*.nii.gz, *T1c*.nii.gz" placeholder="*T1ce*.nii.gz" autocomplete="off">
+          </label>
+          <label class="field-box">
+            <strong>T2 通配符</strong>
+            <input id="wc-pat-t2" class="mono" type="text" value="*T2*.nii.gz" placeholder="*T2*.nii.gz" autocomplete="off">
+          </label>
+          <label class="field-box">
+            <strong>FLAIR 通配符</strong>
+            <input id="wc-pat-flair" class="mono" type="text" value="*FLAIR*.nii.gz" placeholder="*FLAIR*.nii.gz" autocomplete="off">
+          </label>
+        </div>
+        <p class="wc-hint-line">大小写不敏感，支持逗号分隔多条规则（如 <code>*T1ce*.nii.gz, *ce*.mgz</code>），留空表示不匹配该序列；T1ce 自动优先于 T1 匹配。处理按两阶段执行：第一步对 &gt;2 mm 厚扫运行 ECLARE 超分、按需 SuperSynth 补齐并统一配准定稿 <code>native_space/</code>；第二步执行 M2FTrans、血管提取、<code>recon-all-clinical</code> 皮层与 ASEG 贴合面。</p>
+
+        <p id="wc-scan-warnings" class="import-feedback" role="status" aria-live="polite"></p>
+
+        <div id="wc-results-box" class="pipeline-box" hidden>
+          <div class="stat-cards-grid" aria-label="扫描统计看板">
+            <div class="stat-card">
+              <span class="stat-card-label">患者总数</span>
+              <strong class="stat-card-value mono" id="wc-stat-patients">0</strong>
+              <span class="stat-card-sub" id="wc-stat-breakdown">—</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-card-label">匹配文件总数</span>
+              <strong class="stat-card-value mono" id="wc-stat-files">0</strong>
+              <span class="stat-card-sub" id="wc-stat-files-sub">已匹配三维影像</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-card-label">各序列匹配与缺失统计</span>
+              <div class="mod-stat-grid" id="wc-stat-modalities"></div>
+            </div>
+          </div>
+
+          <div class="wc-filter-bar">
+            <div class="wc-filter-tabs" id="wc-filter-tabs" role="group" aria-label="筛选患者">
+              <button class="wc-filter-btn active" type="button" data-filter="all">全部 (0)</button>
+              <button class="wc-filter-btn" type="button" data-filter="complete">齐全 (0)</button>
+              <button class="wc-filter-btn" type="button" data-filter="missing">有缺失 (0)</button>
+              <button class="wc-filter-btn" type="button" data-filter="issue">多匹配/空 (0)</button>
+            </div>
+            <div class="batch-quick-actions">
+              <button class="quiet" id="wc-select-valid-btn" type="button">全选可提交</button>
+              <button class="quiet" id="wc-select-none-btn" type="button">清空选择</button>
+            </div>
+          </div>
+
+          <div class="inventory-table-wrap">
+            <table class="inventory-table batch-table" id="wc-table">
+              <thead>
+                <tr>
+                  <th>纳入</th>
+                  <th>患者目录</th>
+                  <th>T1</th>
+                  <th>T1ce</th>
+                  <th>T2</th>
+                  <th>FLAIR</th>
+                  <th>缺失序列 / 状态</th>
+                </tr>
+              </thead>
+              <tbody id="wc-tbody"></tbody>
+            </table>
+          </div>
+
+          <div class="wc-submit-bar">
+            <div class="guided-toggles">
+              <label class="compact-field">
+                <span id="wc-name-label">批次名称</span>
+                <input id="wc-name-input" class="wc-name-input" type="text" maxlength="40" placeholder="可选，如 胶质瘤队列">
+              </label>
+              <label class="toggle-chip" id="wc-eclare-chip" title="自动对层厚 > 2 mm 的厚扫序列进行 ECLARE 独立超分">
+                <input id="wc-eclare-cb" type="checkbox" checked>
+                <span>ECLARE 厚扫超分</span>
+              </label>
+              <label class="toggle-chip" id="wc-supersynth-chip" title="缺失 T1/T2/FLAIR 且具备 T1ce 时按需运行 SuperSynth 补齐（仅用于显示，不输入 M2FTrans）">
+                <input id="wc-supersynth-cb" type="checkbox">
+                <span>SuperSynth 缺失补齐</span>
+              </label>
+              <label class="toggle-chip" id="wc-m2f-chip">
+                <input id="wc-m2f-cb" type="checkbox" checked>
+                <span>M2FTrans 分割</span>
+              </label>
+              <label class="toggle-chip" id="wc-recon-chip" title="运行 FreeSurfer recon-all-clinical 重建双侧皮层 pial/white 并生成 ASEG 标准平滑贴合面">
+                <input id="wc-recon-cb" type="checkbox" checked>
+                <span>recon-all-clinical 皮层/ASEG</span>
+              </label>
+              <label class="toggle-chip" id="wc-mni-chip">
+                <input id="wc-mni-cb" type="checkbox" checked>
+                <span>MNI 1 mm</span>
+              </label>
+              <label class="toggle-chip" id="wc-vasc-chip">
+                <input id="wc-vasc-cb" type="checkbox">
+                <span>血管提取</span>
+              </label>
+              <label class="guided-method-wrap" id="wc-vasc-method-wrap" hidden>
+                <select id="wc-vasc-method-select" aria-label="血管算法">
+                  <option value="frangi">Frangi</option>
+                </select>
+              </label>
+              <label class="toggle-chip" id="wc-pause-stage1-chip" title="默认全自动连跑两阶段；勾选后将在第一步患者空间 native_space/ 定稿后暂停，等待人工质控确认再继续第二步">
+                <input id="wc-pause-stage1-cb" type="checkbox">
+                <span>第一步后暂停复核</span>
+              </label>
+              <label class="toggle-chip" id="wc-skip-wrap">
+                <input id="wc-skip-invalid-cb" type="checkbox" checked>
+                <span>跳过异常患者</span>
+              </label>
+            </div>
+            <button class="primary import-primary" id="wc-submit-btn" type="button">开始处理</button>
+          </div>
+        </div>
+
+        <p id="guided-feedback" class="import-feedback" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="panel import-panel" id="pipeline-jobs-section" aria-labelledby="jobs-queue-title">
+        <div class="import-section-head">
+          <div class="section-title-group">
+            <h2 id="jobs-queue-title">预处理任务队列</h2>
+            <span class="field-label">按批次分组显示进度，完成后一键进入电极定位</span>
+          </div>
+          <button class="quiet" id="refresh-jobs-btn" type="button">刷新队列</button>
+        </div>
+        <div id="pipeline-jobs-list" class="import-list">
+          <p class="case-empty">暂无预处理任务。</p>
+        </div>
+      </section>
+
+      <details class="panel advanced-disclosure" id="advanced-preprocess-disclosure">
+        <summary class="advanced-summary">
+          <span>高级与兼容模式</span>
+          <span class="field-label">多序列手工盘点 · 已有 M2FTrans 结果目录 · 单份 T1 本地 HD-BET 快速导入</span>
+        </summary>
+        <div class="advanced-body">
+          <section class="advanced-subpanel" id="pipeline-section" aria-labelledby="pipeline-title">
+            <div class="import-section-head">
+              <h3 id="pipeline-title">多序列盘点与自定义流水线</h3>
+              <button class="quiet" id="refresh-capabilities-btn" type="button">刷新环境与容器能力</button>
+            </div>
+
+            <div class="pipeline-box" id="pipeline-capabilities-box">
+              <div class="import-section-head">
+                <strong>可用处理阶段与已运行容器</strong>
+                <span class="field-label">配准和肿瘤分割复用本机容器。血管任务使用 vascular-extraction 镜像。</span>
+              </div>
+              <div id="pipeline-steps-box" class="pipeline-steps-grid">
+                <span class="field-label">正在读取本机处理能力…</span>
+              </div>
+              <div class="placement-controls">
+                <label class="compact-field">
+                  <span>执行容器</span>
+                  <select id="pipeline-container-select">
+                    <option value="">自动选用已运行容器（M2FTrans GPU + Neurodesktop 按阶段协同）</option>
+                  </select>
+                </label>
+                <label class="compact-field" id="pipeline-vascular-method-wrap" hidden>
+                  <span>血管提取算法</span>
+                  <select id="pipeline-vascular-method-select">
+                    <option value="frangi">Frangi</option>
+                  </select>
+                </label>
+                <span id="pipeline-container-note" class="field-label mono"></span>
+              </div>
+            </div>
+
+            <div class="import-grid">
+              <label class="field-box">
+                <strong>本地影像目录或文件 <span>本机绝对路径 · NIfTI / MGZ / DICOM 目录或 ZIP</span></strong>
+                <input id="inventory-path-input" type="text" placeholder="例如 D:\data\patient01_dicom 或 D:\data\nifti_folder">
+              </label>
+              <label class="field-box">
+                <strong>已有 M2FTrans 结果目录 <span>可选 · 直接复用原始空间脑掩膜与肿瘤分割，不再重复运行 HD-BET</span></strong>
+                <input id="pipeline-m2ftrans-results-input" type="text" placeholder="例如 D:\results\patient01_m2ftrans（含 qc.json、brain_mask_native.nii.gz、segmentation_native.nii.gz）">
+              </label>
+              <label class="field-box">
+                <strong>病例代号 <span>可选</span></strong>
+                <input id="pipeline-label-input" type="text" maxlength="40" placeholder="例如 SUBJ-001">
+              </label>
+            </div>
+            <p id="pipeline-m2ftrans-note" class="import-feedback" role="status" aria-live="polite" hidden></p>
+            <div class="import-submit-row">
+              <button class="primary-soft" id="inventory-scan-btn" type="button">盘点本地序列</button>
+            </div>
+            <div id="inventory-warnings" class="import-feedback" role="status" aria-live="polite"></div>
+
+            <div id="inventory-confirm-box" class="pipeline-box" hidden>
+              <div class="import-section-head">
+                <strong>确认序列模态、原始来源与定位参考影像</strong>
+                <span class="field-label">请人工核对序列模态与实采/合成来源；启用 M2FTrans 时定位参考作为配准中心</span>
+              </div>
+              <div class="inventory-table-wrap">
+                <table class="inventory-table" id="inventory-table">
+                  <thead>
+                    <tr>
+                      <th>序列 / 文件</th>
+                      <th>格式与扫描信息</th>
+                      <th>尺寸 / 体素间距 (mm)</th>
+                      <th>确认模态</th>
+                      <th>原始来源</th>
+                      <th>定位参考 (native)</th>
+                      <th>提示</th>
+                    </tr>
+                  </thead>
+                  <tbody id="inventory-tbody"></tbody>
+                </table>
+              </div>
+              <div class="import-submit-row">
+                <button class="primary import-primary" id="pipeline-submit-btn" type="button">确认并提交后台任务</button>
+              </div>
+            </div>
+            <p id="pipeline-feedback" class="import-feedback" role="status" aria-live="polite"></p>
+          </section>
+
+          <section class="advanced-subpanel" id="quick-import-section" aria-label="单份 T1 快速导入">
+            <div class="import-section-head">
+              <h3>单份 T1 快速生成包络面</h3>
+              <span class="field-label">上传单份 T1（及可选同网格肿瘤掩膜、血管影像）运行本机 HD-BET</span>
+            </div>
+            <form action="/import" method="post" enctype="multipart/form-data" id="import-form">
+              <div class="guided-fields-grid">
+                <label class="field-box">
+                  <strong>病例代号 <span>可选</span></strong>
+                  <input id="label-input" type="text" name="label" maxlength="40" placeholder="例如 SUBJ-01">
+                </label>
+                <label class="field-box">
+                  <strong>T1 参考影像 <span>必填 · .nii / .nii.gz / .mgz / .mgh</span></strong>
+                  <input id="t1-input" type="file" name="t1" accept=".nii,.nii.gz,.mgz,.mgh" required>
+                </label>
+                <label class="field-box">
+                  <strong>肿瘤掩膜 <span>可选 · 同网格二值掩膜</span></strong>
+                  <input id="tumor-input" type="file" name="tumor" accept=".nii,.nii.gz,.mgz,.mgh">
+                </label>
+                <label class="field-box">
+                  <strong>血管模态 <span>可选 · 同网格连续或二值血管影像</span></strong>
+                  <input id="vascular-input" type="file" name="vascular" accept=".nii,.nii.gz,.mgz,.mgh">
+                </label>
+              </div>
+              <div class="import-submit-row">
+                <button class="primary import-primary" id="import-start" type="submit">生成包络面并打开定位</button>
+                <button class="quiet" id="import-cancel" type="button" hidden>取消生成</button>
+              </div>
+            </form>
+
+            <div id="import-progress" class="import-progress" hidden>
+              <div class="progress-bar"><span class="progress-indeterminate"></span></div>
+              <div class="progress-meta">
+                <span id="import-status" role="status" aria-live="polite"></span>
+                <span id="import-elapsed" class="mono"></span>
+              </div>
+              <pre id="import-log" class="import-log mono" hidden></pre>
+            </div>
+            <p id="import-feedback" class="import-feedback" role="status" aria-live="polite"></p>
+          </section>
+        </div>
+      </details>
+    </div>
+
+    <!-- ── Module 2: Electrode Localization (/localize) ───────────────── -->
+    <div id="module-localize" class="module-view"{{localize_hidden}}>
+      <section class="panel import-panel" id="saved-cases-section" aria-labelledby="saved-title">
+        <div class="import-section-head">
+          <div class="section-title-group">
+            <h2 id="saved-title">病例管理与电极定位</h2>
+            <span class="field-label">启动三维电极定位工作台，管理血管模态与摆位进程</span>
+          </div>
+          <a class="quiet" href="/preprocess">前往影像预处理</a>
+        </div>
+        <p id="localize-feedback" class="import-feedback" role="status" aria-live="polite"></p>
+        <ul class="import-list" id="saved-cases-list">{{saved_cases}}</ul>
+        <input id="attach-vascular-input" type="file" accept=".nii,.nii.gz,.mgz,.mgh" hidden>
+      </section>
+
+      <section class="panel import-panel" id="register-case-section" aria-labelledby="register-case-title">
+        <div class="import-section-head">
+          <div class="section-title-group">
+            <h2 id="register-case-title">登记或打开已有病例包</h2>
+            <span class="field-label">外部引用本机现有 case.json，不重复复制影像文件</span>
+          </div>
+        </div>
+        <div class="register-inline-row">
+          <label class="field-box register-input-box">
+            <strong>病例清单路径 <span>本机 case.json 绝对路径</span></strong>
+            <input id="register-manifest-input" type="text" placeholder="例如 D:\cases\sub-001\ecoloc\case.json" autocomplete="off">
+          </label>
+          <div class="register-actions">
+            <button class="primary import-primary" id="register-open-btn" type="button">登记并打开定位</button>
+            <button class="quiet" id="register-case-btn" type="button">仅登记到列表</button>
+          </div>
+        </div>
+        <p id="register-feedback" class="import-feedback" role="status" aria-live="polite"></p>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    const activeModule = document.body.dataset.activeModule || 'preprocess';
+
+    function setBoxFeedback(el, msg, isError = false) {
+      if (!el) return;
+      el.textContent = msg || '';
+      el.className = isError ? 'import-feedback import-error' : 'import-feedback';
+    }
+
+    /* ── Legacy Single-T1 Quick Import (Advanced Disclosure) ──────────── */
+    const quickImportSection = document.querySelector('#quick-import-section');
+    const advancedDisclosure = document.querySelector('#advanced-preprocess-disclosure');
+    const importForm = document.querySelector('#import-form');
+    const progressBox = document.querySelector('#import-progress');
+    const statusText = document.querySelector('#import-status');
+    const elapsedText = document.querySelector('#import-elapsed');
+    const logBox = document.querySelector('#import-log');
+    const importFeedback = document.querySelector('#import-feedback');
+    const cancelBtn = document.querySelector('#import-cancel');
+    let pollTimer = null;
+    let activeJobId = null;
+    let pollFailures = 0;
+
+    function setImportBusy(busy) {
+      if (quickImportSection) {
+        for (const ctrl of quickImportSection.querySelectorAll('button, input')) {
+          if (ctrl !== cancelBtn) ctrl.disabled = busy;
+        }
+      }
+      cancelBtn.hidden = !busy;
+      progressBox.hidden = !busy;
+    }
+
+    function stopPolling() {
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      pollFailures = 0;
+    }
+
+    function finishImportWithError(message) {
+      stopPolling();
+      activeJobId = null;
+      setImportBusy(false);
+      setBoxFeedback(importFeedback, message, true);
+    }
+
+    function startPolling(jobId) {
+      activeJobId = jobId || activeJobId;
+      stopPolling();
+      pollTimer = setInterval(pollStatus, 1000);
+      pollStatus();
+    }
+
+    async function pollStatus() {
+      try {
+        const res = await fetch('/status', { cache: 'no-store' });
+        if (!res.ok) throw new Error('status');
+        pollFailures = 0;
+        const data = await res.json();
+        if (data.stage) statusText.textContent = data.stage;
+        if (typeof data.elapsed_s === 'number') elapsedText.textContent = `已用 ${data.elapsed_s.toFixed(0)} s`;
+        if (data.log_tail) {
+          logBox.textContent = data.log_tail;
+          logBox.hidden = false;
+        }
+        if (data.state === 'done' && data.url) {
+          stopPolling();
+          activeJobId = null;
+          window.location.assign(data.url);
+          return;
+        }
+        if (data.state === 'error' || data.state === 'cancelled') {
+          if (!activeJobId || data.job_id === activeJobId) {
+            finishImportWithError(data.error || '导入未完成，请重试。');
+          }
+          return;
+        }
+        if (!data.busy && activeJobId && data.state === 'idle') {
+          finishImportWithError('导入任务已中断，请重新提交。');
+        }
+      } catch (_) {
+        pollFailures += 1;
+        if (pollFailures >= 5) {
+          finishImportWithError('与本机服务的连接中断，请检查启动窗口（若服务已重启请刷新页面）。');
+        } else {
+          statusText.textContent = `正在重连本机服务（第 ${pollFailures}/5 次）…`;
+        }
+      }
+    }
+
+    async function checkInitialStatus() {
+      try {
+        const res = await fetch('/status', { cache: 'no-store' });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.busy && data.job_id) {
+          if (advancedDisclosure) advancedDisclosure.open = true;
+          setImportBusy(true);
+          cancelBtn.disabled = false;
+          startPolling(data.job_id);
+        }
+      } catch (_) {}
+    }
+
+    cancelBtn.addEventListener('click', async () => {
+      cancelBtn.disabled = true;
+      statusText.textContent = '正在取消生成…';
+      try {
+        await fetch('/cancel', { method: 'POST' });
+      } catch (_) {}
+    });
+
+    importForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const payload = new FormData(importForm);
+      const request = new XMLHttpRequest();
+      setBoxFeedback(importFeedback, '');
+      setImportBusy(true);
+      cancelBtn.disabled = false;
+      logBox.hidden = true;
+      logBox.textContent = '';
+      statusText.textContent = '正在读取并传输本机影像…';
+      elapsedText.textContent = '已用 0 s';
+      request.open('POST', importForm.action);
+      request.responseType = 'json';
+      request.upload.addEventListener('load', () => {
+        statusText.textContent = '影像已上传，正在校验网格并启动 HD-BET…';
+      });
+      request.addEventListener('load', () => {
+        if (request.status === 202 && request.response?.job_id) {
+          startPolling(request.response.job_id);
+        } else if (request.status === 200 && request.response?.url) {
+          stopPolling();
+          window.location.assign(request.response.url);
+        } else {
+          finishImportWithError(request.response?.error || '请求失败，请重试。');
+        }
+      });
+      request.addEventListener('error', () => finishImportWithError('与本机服务的连接中断，请检查启动窗口。'));
+      request.send(payload);
+    });
+
+    /* ── Localization Module: Saved Cases & Case Registration ─────────── */
+    const localizeSection = document.querySelector('#module-localize');
+    const localizeFeedback = document.querySelector('#localize-feedback');
+    const attachVascularInput = document.querySelector('#attach-vascular-input');
+    let pendingVascularCaseId = null;
+
+    function setLocalizeBusy(busy) {
+      if (!localizeSection) return;
+      for (const btn of localizeSection.querySelectorAll('#saved-cases-section button')) {
+        btn.disabled = busy;
+      }
+    }
+
+    for (const form of document.querySelectorAll('form.case-open-form')) {
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        setLocalizeBusy(true);
+        setBoxFeedback(localizeFeedback, '正在启动三维电极定位工作台…');
+        try {
+          const res = await fetch(form.action, { method: 'POST' });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.url) {
+            window.location.assign(data.url);
+            return;
+          }
+          setBoxFeedback(localizeFeedback, data.error || '无法启动电极定位工作台，请重试。', true);
+          setLocalizeBusy(false);
+        } catch (_) {
+          setBoxFeedback(localizeFeedback, '与本机服务的连接中断。', true);
+          setLocalizeBusy(false);
+        }
+      });
+    }
+
+    attachVascularInput.addEventListener('change', async () => {
+      const file = attachVascularInput.files?.[0];
+      const id = pendingVascularCaseId;
+      attachVascularInput.value = '';
+      pendingVascularCaseId = null;
+      if (!file || !id) return;
+      setBoxFeedback(localizeFeedback, `正在校验并上传血管影像到病例 ${id}…`);
+      const payload = new FormData();
+      payload.append('vascular', file);
+      try {
+        const res = await fetch(`/vascular/${id}`, { method: 'POST', body: payload });
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.updated) {
+          window.location.reload();
+        } else {
+          setBoxFeedback(localizeFeedback, data.error || '上传血管影像失败，请检查文件格式与对齐空间。', true);
+        }
+      } catch (_) {
+        setBoxFeedback(localizeFeedback, '与本机服务的连接中断。', true);
+      }
+    });
+
+    for (const button of document.querySelectorAll('button[data-action]')) {
+      button.addEventListener('click', async () => {
+        const action = button.dataset.action;
+        const id = button.dataset.id;
+        if (action === 'vascular') {
+          pendingVascularCaseId = id;
+          attachVascularInput.click();
+          return;
+        }
+        if (action === 'delete' && !window.confirm(`确定删除病例 ${id} 及其所有本地定位和包络面文件吗？此操作不可恢复。`)) {
+          return;
+        }
+        if (action === 'unregister') {
+          const label = button.dataset.label || id;
+          if (!window.confirm(`确定将外部登记病例「${label}」从列表中移除吗？仅移出列表记录，不会删除原目录中的病例文件。`)) {
+            return;
+          }
+        }
+        button.disabled = true;
+        try {
+          const res = await fetch(`/${action}/${encodeURIComponent(id)}`, { method: 'POST' });
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) {
+            window.location.reload();
+          } else {
+            setBoxFeedback(localizeFeedback, data.error || '操作失败，请刷新页面重试。', true);
+            button.disabled = false;
+          }
+        } catch (_) {
+          setBoxFeedback(localizeFeedback, '与本机服务的连接中断。', true);
+          button.disabled = false;
+        }
+      });
+    }
+
+    const registerInput = document.querySelector('#register-manifest-input');
+    const registerBtn = document.querySelector('#register-case-btn');
+    const registerOpenBtn = document.querySelector('#register-open-btn');
+    const registerFeedback = document.querySelector('#register-feedback');
+
+    async function handleRegisterCase(openAfter) {
+      const manifestPath = registerInput.value.trim();
+      if (!manifestPath) {
+        setBoxFeedback(registerFeedback, '请输入本机 case.json 的绝对路径。', true);
+        return;
+      }
+      registerBtn.disabled = true;
+      registerOpenBtn.disabled = true;
+      setBoxFeedback(registerFeedback, openAfter ? '正在校验病例清单并启动电极定位…' : '正在校验并登记病例清单…');
+      try {
+        const res = await fetch('/api/pipeline/register-case', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ manifest_path: manifestPath, open: openAfter }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setBoxFeedback(registerFeedback, data.error || '登记病例包失败，请检查路径与清单格式。', true);
+          return;
+        }
+        if (openAfter && data.url) {
+          window.location.assign(data.url);
+          return;
+        }
+        if (openAfter && data.open_error) {
+          setBoxFeedback(registerFeedback, data.open_error, true);
+          return;
+        }
+        window.location.assign('/localize');
+      } catch (_) {
+        setBoxFeedback(registerFeedback, '与本机服务的连接中断。', true);
+      } finally {
+        registerBtn.disabled = false;
+        registerOpenBtn.disabled = false;
+      }
+    }
+
+    registerBtn.addEventListener('click', () => handleRegisterCase(false));
+    registerOpenBtn.addEventListener('click', () => handleRegisterCase(true));
+
+    /* ── Simplified Wildcard Preprocessing Module (Batch & Single) ────── */
+    const guidedCapsList = document.querySelector('#guided-caps-list');
+    const guidedCapsWarning = document.querySelector('#guided-caps-warning');
+    const guidedRefreshCapsBtn = document.querySelector('#guided-refresh-caps-btn');
+    const guidedRuntimeCfgBtn = document.querySelector('#guided-runtime-cfg-btn');
+    const runtimeConfigPanel = document.querySelector('#runtime-config-panel');
+    const runtimeDiagList = document.querySelector('#runtime-diag-list');
+    const runtimeConfigForm = document.querySelector('#runtime-config-form');
+    const rtConfigPathEl = document.querySelector('#rt-config-path');
+    const rtSaveBtn = document.querySelector('#rt-save-btn');
+    const runtimeConfigFeedback = document.querySelector('#runtime-config-feedback');
+    const rtInputs = {
+      freesurfer_sif: document.querySelector('#rt-freesurfer-sif'),
+      fs_license: document.querySelector('#rt-fs-license'),
+      sif_freesurfer_home: document.querySelector('#rt-fs-home'),
+      models_dir: document.querySelector('#rt-models-dir'),
+      fsl_sif: document.querySelector('#rt-fsl-sif'),
+      mni_template: document.querySelector('#rt-mni-template'),
+    };
+    const rtSourceTags = {
+      freesurfer_sif: document.querySelector('#rt-src-freesurfer_sif'),
+      fs_license: document.querySelector('#rt-src-fs_license'),
+      sif_freesurfer_home: document.querySelector('#rt-src-sif_freesurfer_home'),
+      models_dir: document.querySelector('#rt-src-models_dir'),
+      fsl_sif: document.querySelector('#rt-src-fsl_sif'),
+      mni_template: document.querySelector('#rt-src-mni_template'),
+    };
+
+    const modeTabBatch = document.querySelector('#mode-tab-batch');
+    const modeTabSingle = document.querySelector('#mode-tab-single');
+    const wcPathLabel = document.querySelector('#wc-path-label');
+    const wcPathInput = document.querySelector('#wc-path-input');
+    const wcOutputDirLabel = document.querySelector('#wc-output-dir-label');
+    const wcOutputDirInput = document.querySelector('#wc-output-dir-input');
+    const wcScanBtn = document.querySelector('#wc-scan-btn');
+    const wcPatInputs = {
+      t1: document.querySelector('#wc-pat-t1'),
+      t1ce: document.querySelector('#wc-pat-t1ce'),
+      t2: document.querySelector('#wc-pat-t2'),
+      flair: document.querySelector('#wc-pat-flair'),
+    };
+    const wcScanWarnings = document.querySelector('#wc-scan-warnings');
+    const wcResultsBox = document.querySelector('#wc-results-box');
+    const wcStatPatients = document.querySelector('#wc-stat-patients');
+    const wcStatBreakdown = document.querySelector('#wc-stat-breakdown');
+    const wcStatFiles = document.querySelector('#wc-stat-files');
+    const wcStatFilesSub = document.querySelector('#wc-stat-files-sub');
+    const wcStatModalities = document.querySelector('#wc-stat-modalities');
+    const wcFilterTabs = document.querySelector('#wc-filter-tabs');
+    const wcSelectValidBtn = document.querySelector('#wc-select-valid-btn');
+    const wcSelectNoneBtn = document.querySelector('#wc-select-none-btn');
+    const wcTbody = document.querySelector('#wc-tbody');
+    const wcNameLabel = document.querySelector('#wc-name-label');
+    const wcNameInput = document.querySelector('#wc-name-input');
+    const wcEclareChip = document.querySelector('#wc-eclare-chip');
+    const wcEclareCb = document.querySelector('#wc-eclare-cb');
+    const wcSupersynthChip = document.querySelector('#wc-supersynth-chip');
+    const wcSupersynthCb = document.querySelector('#wc-supersynth-cb');
+    const wcM2fChip = document.querySelector('#wc-m2f-chip');
+    const wcM2fCb = document.querySelector('#wc-m2f-cb');
+    const wcReconChip = document.querySelector('#wc-recon-chip');
+    const wcReconCb = document.querySelector('#wc-recon-cb');
+    const wcMniChip = document.querySelector('#wc-mni-chip');
+    const wcMniCb = document.querySelector('#wc-mni-cb');
+    const wcVascChip = document.querySelector('#wc-vasc-chip');
+    const wcVascCb = document.querySelector('#wc-vasc-cb');
+    const wcVascMethodWrap = document.querySelector('#wc-vasc-method-wrap');
+    const wcVascMethodSelect = document.querySelector('#wc-vasc-method-select');
+    const wcPauseStage1Cb = document.querySelector('#wc-pause-stage1-cb');
+    const wcSkipWrap = document.querySelector('#wc-skip-wrap');
+    const wcSkipInvalidCb = document.querySelector('#wc-skip-invalid-cb');
+    const wcSubmitBtn = document.querySelector('#wc-submit-btn');
+    const guidedFeedback = document.querySelector('#guided-feedback');
+
+    const stepsBox = document.querySelector('#pipeline-steps-box');
+    const containerSelect = document.querySelector('#pipeline-container-select');
+    const vascularMethodWrap = document.querySelector('#pipeline-vascular-method-wrap');
+    const vascularMethodSelect = document.querySelector('#pipeline-vascular-method-select');
+    const containerNote = document.querySelector('#pipeline-container-note');
+    const refreshCapsBtn = document.querySelector('#refresh-capabilities-btn');
+
+    const invPathInput = document.querySelector('#inventory-path-input');
+    const m2fResultsInput = document.querySelector('#pipeline-m2ftrans-results-input');
+    const m2fResultsNote = document.querySelector('#pipeline-m2ftrans-note');
+    const invLabelInput = document.querySelector('#pipeline-label-input');
+    const invScanBtn = document.querySelector('#inventory-scan-btn');
+    const invWarnings = document.querySelector('#inventory-warnings');
+    const invConfirmBox = document.querySelector('#inventory-confirm-box');
+    const invTbody = document.querySelector('#inventory-tbody');
+    const pipelineSubmitBtn = document.querySelector('#pipeline-submit-btn');
+    const pipelineFeedback = document.querySelector('#pipeline-feedback');
+
+    const refreshJobsBtn = document.querySelector('#refresh-jobs-btn');
+    const jobsListBox = document.querySelector('#pipeline-jobs-list');
+
+    let currentCapabilities = { steps: [], containers: [], vascular_methods: [], external_stages: [] };
+    let inventoriedItems = [];
+    let inventoriedInputPath = '';
+    let wcMode = 'batch';
+    let wcFilter = 'all';
+    let wcScanData = null;
+    let wcPatients = [];
+    let wcSelectedKeys = new Set();
+    let wcPickedFiles = new Map();
+    let wcRowErrors = new Map();
+    let jobsPollTimer = null;
+    let lastHadM2fResults = false;
+    const savedStepState = {};
+    const userManuallyToggled = new Set();
+    const wcUserToggled = { eclare: false, supersynth: false, m2f: false, recon: false, mni: false, vasc: false };
+
+    const WC_MODS = ['t1', 't1ce', 't2', 'flair'];
+    const WC_MOD_LABELS = { t1: 'T1', t1ce: 'T1ce', t2: 'T2', flair: 'FLAIR' };
+
+    const STAGE_LABELS = {
+      preflight: '前置校验',
+      dicom_convert: 'DICOM 转换',
+      eclare: 'ECLARE 厚扫超分',
+      supersynth: 'SuperSynth 补齐',
+      register: '患者工作网格配准',
+      stage1_qc: '第一步定稿待复核',
+      brain_extract: '脑提取 (HD-BET)',
+      tumor_m2ftrans: 'M2FTrans 分割',
+      m2ftrans_import: '导入 M2FTrans 结果',
+      m2ftrans_results: '导入 M2FTrans 结果',
+      vascular: '血管提取',
+      recon_all_clinical: 'recon-all-clinical 皮层',
+      envelope: '贴合包络面',
+      mni: 'MNI 1 mm',
+      publish: '发布病例包',
+    };
+
+    const GUIDED_CAP_SPEC = [
+      { id: 'eclare', label: 'ECLARE 厚扫超分', required: false },
+      { id: 'supersynth', label: 'SuperSynth', required: false },
+      { id: 'tumor_m2ftrans', label: 'M2FTrans', required: false },
+      { id: 'vascular', label: '血管提取', required: false },
+      { id: 'recon_all_clinical', label: 'recon-all-clinical', required: false },
+      { id: 'mni', label: 'MNI 1 mm', required: false },
+    ];
+
+    const STATE_LABELS = {
+      queued: { text: '排队中', cls: 'badge' },
+      running: { text: '运行中', cls: 'badge badge-live' },
+      awaiting_qc: { text: '待质控复核', cls: 'badge badge-warn' },
+      cancelling: { text: '正在取消', cls: 'badge badge-warn' },
+      cancelled: { text: '已取消', cls: 'badge badge-warn' },
+      failed: { text: '失败', cls: 'badge badge-err' },
+      succeeded: { text: '已完成', cls: 'badge badge-live' },
+    };
+
+    const MODALITY_OPTIONS = [
+      { value: '', label: '忽略 / 不使用' },
+      { value: 't1', label: 'T1（未增强结构像）' },
+      { value: 't1ce', label: 'T1ce（增强 T1）' },
+      { value: 't2', label: 'T2' },
+      { value: 'flair', label: 'FLAIR' },
+      { value: 'brain_mask', label: '已有脑掩膜 (brain_mask)' },
+      { value: 'tumor_mask', label: '已有肿瘤掩膜 (tumor_mask)' },
+      { value: 'vascular_mask', label: '已有血管二值掩膜 (vascular_mask)' },
+      { value: 'vascular_volume', label: '已有连续血管影像 (vascular_volume)' },
+    ];
+
+    const SOURCE_KIND_OPTIONS = [
+      { value: 'unknown', label: '待确认（请核实来源）' },
+      { value: 'acquired', label: '实采序列 (acquired)' },
+      { value: 'synthetic', label: '合成序列 (synthetic)' },
+      { value: 'derived', label: '派生/掩膜 (derived)' },
+    ];
+
+    function setWcMode(mode) {
+      wcMode = mode === 'single' ? 'single' : 'batch';
+      const isSingle = wcMode === 'single';
+      modeTabBatch.classList.toggle('active', !isSingle);
+      modeTabBatch.setAttribute('aria-selected', String(!isSingle));
+      modeTabSingle.classList.toggle('active', isSingle);
+      modeTabSingle.setAttribute('aria-selected', String(isSingle));
+      wcPathLabel.innerHTML = isSingle
+        ? '单个患者文件夹 <span>该患者的各序列影像目录，如 D:\\data\\sub-01</span>'
+        : '批量患者根目录 <span>每个患者一个子文件夹，如 D:\\data\\cohort\\sub-01\\</span>';
+      wcPathInput.placeholder = isSingle
+        ? '例如 D:\\data\\sub-01（目录内包含该患者的各模态影像）'
+        : '例如 D:\\data\\cohort（每个子文件夹为一位患者）';
+      wcOutputDirLabel.innerHTML = isSingle
+        ? '结果输出目录 <span>可选，留空默认输出至本机工作区；指定后输出至 &lt;目录&gt;\\sub-&lt;患者&gt;\\ecoloc\\</span>'
+        : '结果输出目录 <span>可选，留空默认输出至本机工作区；指定后按 sub-&lt;患者&gt;/ecoloc/ 结构输出队列结果</span>';
+      wcNameLabel.textContent = isSingle ? '病例代号' : '批次名称';
+      wcNameInput.placeholder = isSingle ? '可选，默认取文件夹名' : '可选，如 胶质瘤队列';
+      wcSkipWrap.hidden = isSingle;
+      wcResultsBox.hidden = true;
+      wcScanData = null;
+      wcPatients = [];
+      setBoxFeedback(wcScanWarnings, '');
+      setBoxFeedback(guidedFeedback, '');
+    }
+
+    modeTabBatch.addEventListener('click', () => setWcMode('batch'));
+    modeTabSingle.addEventListener('click', () => setWcMode('single'));
+
+    wcEclareCb.addEventListener('change', () => { wcUserToggled.eclare = true; });
+    wcSupersynthCb.addEventListener('change', () => { wcUserToggled.supersynth = true; });
+    wcM2fCb.addEventListener('change', () => { wcUserToggled.m2f = true; });
+    wcReconCb.addEventListener('change', () => { wcUserToggled.recon = true; });
+    wcMniCb.addEventListener('change', () => { wcUserToggled.mni = true; });
+    wcVascCb.addEventListener('change', () => {
+      wcUserToggled.vasc = true;
+      syncWcVascularVisibility();
+    });
+
+    function formatProviderLabel(prov) {
+      if (!prov || typeof prov !== 'object') return '';
+      const kind = String(prov.kind || '').trim().toLowerCase();
+      const runtime = String(prov.runtime || '').trim().toLowerCase();
+      if (kind === 'tools') return 'ecoloc-tools';
+      if (kind === 'infer') return 'ecoloc-infer';
+      if (kind === 'freesurfer') return 'FreeSurfer';
+      if (kind === 'sif') return runtime === 'docker' ? 'FreeSurfer SIF (Docker)' : 'FreeSurfer SIF';
+      if (kind === 'fsl-sif') return runtime === 'docker' ? 'FSL SIF (Docker)' : 'FSL SIF';
+      if (kind.startsWith('legacy')) {
+        const ref = prov.name || prov.container || prov.image;
+        return ref ? `legacy:${ref}` : 'legacy';
+      }
+      return kind;
+    }
+
+    function populateVascularMethodSelect(selectEl, methods, includeAllOption = true) {
+      const prev = selectEl.value;
+      selectEl.innerHTML = '';
+      const availableCount = methods.filter((m) => m.available !== false).length;
+      if (includeAllOption && availableCount > 1) {
+        const allOpt = document.createElement('option');
+        allOpt.value = 'all';
+        allOpt.textContent = `全部算法对比（${availableCount} 种）`;
+        selectEl.append(allOpt);
+      }
+      for (const m of methods) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.disabled = m.available === false;
+        const provTag = formatProviderLabel(m.provider);
+        if (m.available === false) {
+          opt.textContent = `${m.label || m.id} (不可用)`;
+        } else {
+          opt.textContent = provTag ? `${m.label || m.id} · ${provTag}` : (m.label || m.id);
+        }
+        if (m.reason) opt.title = m.reason;
+        else if (m.provider?.image) opt.title = `${provTag} (${m.provider.image})`;
+        selectEl.append(opt);
+      }
+      if (!selectEl.options.length) {
+        const fallback = document.createElement('option');
+        fallback.value = 'vesselfm';
+        fallback.textContent = 'vesselFM';
+        selectEl.append(fallback);
+      }
+      if (prev && [...selectEl.options].some((o) => o.value === prev && !o.disabled)) {
+        selectEl.value = prev;
+      } else {
+        const vesselfm = [...selectEl.options].find((o) => o.value === 'vesselfm' && !o.disabled);
+        const frangi = [...selectEl.options].find((o) => o.value === 'frangi' && !o.disabled);
+        const firstOk = [...selectEl.options].find((o) => !o.disabled);
+        if (vesselfm) selectEl.value = vesselfm.value;
+        else if (frangi) selectEl.value = frangi.value;
+        else if (firstOk) selectEl.value = firstOk.value;
+      }
+    }
+
+    function syncWcVascularVisibility() {
+      const hasMethods = currentCapabilities.vascular_methods.some((m) => m.available !== false);
+      wcVascMethodWrap.hidden = !(hasMethods && wcVascCb.checked && !wcVascCb.disabled);
+    }
+
+    function vascularSelectionPayload(selectEl) {
+      const value = selectEl?.value || 'vesselfm';
+      return value === 'all' ? { vascular_methods: 'all' } : { vascular_method: value };
+    }
+
+    const RT_SOURCE_LABELS = {
+      env: '环境变量覆盖',
+      config: '本机配置',
+      convention: '约定目录自动发现',
+      default: '默认值',
+      unset: '未配置',
+    };
+
+    function setRuntimePanelOpen(open) {
+      if (!runtimeConfigPanel) return;
+      runtimeConfigPanel.hidden = !open;
+      if (guidedRuntimeCfgBtn) {
+        guidedRuntimeCfgBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        guidedRuntimeCfgBtn.textContent = open ? '收起环境配置' : '环境配置';
+      }
+    }
+
+    function renderRuntimeConfig(runtime, syncInputs = false) {
+      if (!runtime || typeof runtime !== 'object') return;
+      if (rtConfigPathEl && runtime.config_path) {
+        rtConfigPathEl.textContent = runtime.config_path;
+      }
+      const saved = runtime.saved || {};
+      const effective = runtime.effective || {};
+      for (const [key, input] of Object.entries(rtInputs)) {
+        if (!input) continue;
+        const eff = effective[key] || {};
+        if (syncInputs || !input.dataset.dirty) {
+          input.value = saved[key] || '';
+          delete input.dataset.dirty;
+        }
+        const tag = rtSourceTags[key];
+        if (tag) {
+          const src = String(eff.source || 'unset');
+          const label = RT_SOURCE_LABELS[src] || src;
+          let extra = '';
+          if (src === 'env' && eff.value) extra = `：${eff.value}`;
+          else if (src === 'convention' && eff.value) extra = `：${eff.value}`;
+          else if (src === 'default' && eff.value) extra = `（${eff.value}）`;
+          else if (eff.value && eff.exists === false) extra = '（路径不存在）';
+          tag.textContent = label + extra;
+          tag.className = 'rt-source-tag'
+            + (src === 'env' ? ' is-env' : (eff.exists === false && eff.value ? ' is-warn' : ''));
+        }
+      }
+    }
+
+    function applyCapabilitiesPayload(data, syncRuntimeInputs = false) {
+      currentCapabilities = {
+        steps: Array.isArray(data.steps) ? data.steps : [],
+        containers: Array.isArray(data.containers) ? data.containers : [],
+        vascular_methods: Array.isArray(data.vascular_methods) ? data.vascular_methods : [],
+        external_stages: Array.isArray(data.external_stages) ? data.external_stages : [],
+        providers: (data.providers && typeof data.providers === 'object') ? data.providers : {},
+        runtime: (data.runtime && typeof data.runtime === 'object') ? data.runtime : null,
+      };
+      renderGuidedCapabilities();
+      renderCapabilities();
+      if (currentCapabilities.runtime) {
+        renderRuntimeConfig(currentCapabilities.runtime, syncRuntimeInputs);
+      }
+    }
+
+    async function loadCapabilities() {
+      const prevRefreshText = guidedRefreshCapsBtn?.textContent || '刷新环境';
+      if (guidedRefreshCapsBtn) {
+        guidedRefreshCapsBtn.disabled = true;
+        guidedRefreshCapsBtn.textContent = '检测中…';
+      }
+      try {
+        const res = await fetch('/api/pipeline/capabilities', { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = data.error || '无法读取处理能力。';
+          guidedCapsList.textContent = msg;
+          stepsBox.textContent = msg;
+          return;
+        }
+        applyCapabilitiesPayload(data, false);
+      } catch (_) {
+        const msg = '无法连接本机流水线能力接口。';
+        guidedCapsList.textContent = msg;
+        stepsBox.textContent = msg;
+      } finally {
+        if (guidedRefreshCapsBtn) {
+          guidedRefreshCapsBtn.disabled = false;
+          guidedRefreshCapsBtn.textContent = prevRefreshText;
+        }
+      }
+    }
+
+    function renderGuidedCapabilities() {
+      const stepMap = new Map(currentCapabilities.steps.map((s) => [s.id, s]));
+      const providers = currentCapabilities.providers || {};
+      const availableVascMethods = currentCapabilities.vascular_methods.filter((m) => m.available !== false);
+
+      guidedCapsList.innerHTML = '';
+      if (runtimeDiagList) runtimeDiagList.innerHTML = '';
+      for (const spec of GUIDED_CAP_SPEC) {
+        const step = stepMap.get(spec.id);
+        const provEntry = providers[spec.id] || (spec.id === 'mni' ? providers.register : null);
+        const provLabel = formatProviderLabel(provEntry?.provider);
+        let available = Boolean(step && step.available);
+        if (spec.id === 'vascular' && currentCapabilities.vascular_methods.length && !availableVascMethods.length) {
+          available = false;
+        }
+        const reason = (!available ? (step?.reason || provEntry?.reason || '未检测到可用执行源') : (step?.reason || provEntry?.reason || ''));
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'cap-pill cap-pill-btn ' + (available ? 'is-ok' : 'is-muted');
+        const tipParts = [];
+        if (provEntry?.provider?.image) tipParts.push(`Provider: ${provLabel} (${provEntry.provider.image})`);
+        else if (provLabel) tipParts.push(`Provider: ${provLabel}`);
+        if (reason) tipParts.push(reason);
+        tipParts.push('点击查看环境诊断与配置');
+        pill.title = tipParts.join(' · ');
+        pill.addEventListener('click', () => {
+          setRuntimePanelOpen(runtimeConfigPanel ? runtimeConfigPanel.hidden : true);
+        });
+        const dot = document.createElement('span');
+        dot.className = 'pill-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        const text = document.createElement('span');
+        if (spec.id === 'vascular' && available && availableVascMethods.length) {
+          text.textContent = `${spec.label} · ${availableVascMethods.length} 算法`;
+        } else if (available && provLabel) {
+          text.textContent = `${spec.label} · ${provLabel}`;
+        } else {
+          text.textContent = `${spec.label} · ${available ? '就绪' : '不可用'}`;
+        }
+        pill.append(dot, text);
+        guidedCapsList.append(pill);
+
+        if (runtimeDiagList) {
+          const item = document.createElement('div');
+          item.className = 'runtime-diag-item ' + (available ? 'is-ok' : 'is-muted');
+          const head = document.createElement('div');
+          head.className = 'runtime-diag-head';
+          const title = document.createElement('strong');
+          title.textContent = spec.label;
+          const badge = document.createElement('span');
+          badge.className = 'mono';
+          const dev = provEntry?.provider?.device;
+          if (spec.id === 'vascular' && available) {
+            badge.textContent = `${availableVascMethods.length} 种算法就绪`;
+          } else if (available) {
+            badge.textContent = [provLabel || '就绪', dev].filter(Boolean).join(' · ');
+          } else {
+            badge.textContent = '不可用';
+          }
+          head.append(title, badge);
+          item.append(head);
+          if (provEntry?.provider?.image && available) {
+            const meta = document.createElement('div');
+            meta.className = 'runtime-diag-meta mono';
+            meta.textContent = provEntry.provider.image;
+            item.append(meta);
+          }
+          if (reason) {
+            const msg = document.createElement('div');
+            msg.className = 'runtime-diag-reason';
+            msg.textContent = reason;
+            item.append(msg);
+          }
+          runtimeDiagList.append(item);
+        }
+      }
+
+      const eclareStep = stepMap.get('eclare');
+      const eclareAvail = Boolean(eclareStep && eclareStep.available);
+      wcEclareCb.disabled = !eclareAvail;
+      wcEclareChip.classList.toggle('is-unavailable', !eclareAvail);
+      if (eclareStep?.reason) wcEclareChip.title = eclareStep.reason;
+      if (!eclareAvail) wcEclareCb.checked = false;
+      else if (!wcUserToggled.eclare) wcEclareCb.checked = true;
+
+      const ssStep = stepMap.get('supersynth');
+      const ssAvail = Boolean(ssStep && ssStep.available);
+      wcSupersynthCb.disabled = !ssAvail;
+      wcSupersynthChip.classList.toggle('is-unavailable', !ssAvail);
+      if (ssStep?.reason) wcSupersynthChip.title = ssStep.reason;
+      if (!ssAvail) wcSupersynthCb.checked = false;
+
+      const m2fStep = stepMap.get('tumor_m2ftrans');
+      const m2fAvail = Boolean(m2fStep && m2fStep.available);
+      wcM2fCb.disabled = !m2fAvail;
+      wcM2fChip.classList.toggle('is-unavailable', !m2fAvail);
+      wcM2fChip.title = m2fStep?.reason || '';
+      if (!m2fAvail) wcM2fCb.checked = false;
+      else if (!wcUserToggled.m2f) wcM2fCb.checked = true;
+
+      const reconStep = stepMap.get('recon_all_clinical');
+      const reconAvail = Boolean(reconStep && reconStep.available);
+      wcReconCb.disabled = !reconAvail;
+      wcReconChip.classList.toggle('is-unavailable', !reconAvail);
+      if (reconStep?.reason) wcReconChip.title = reconStep.reason;
+      if (!reconAvail) wcReconCb.checked = false;
+      else if (!wcUserToggled.recon) wcReconCb.checked = true;
+
+      const mniStep = stepMap.get('mni');
+      const mniAvail = Boolean(mniStep && mniStep.available);
+      wcMniCb.disabled = !mniAvail;
+      wcMniChip.classList.toggle('is-unavailable', !mniAvail);
+      wcMniChip.title = mniStep?.reason || '';
+      if (!mniAvail) wcMniCb.checked = false;
+      else if (!wcUserToggled.mni) wcMniCb.checked = true;
+
+      const vascStep = stepMap.get('vascular');
+      const vascAvail = Boolean(vascStep && vascStep.available) && availableVascMethods.length > 0;
+      wcVascCb.disabled = !vascAvail;
+      wcVascChip.classList.toggle('is-unavailable', !vascAvail);
+      wcVascChip.title = vascStep?.reason || '';
+      if (!vascAvail) wcVascCb.checked = false;
+
+      populateVascularMethodSelect(wcVascMethodSelect, currentCapabilities.vascular_methods, true);
+      syncWcVascularVisibility();
+    }
+
+    function getPatientSelectedMatch(patient, mod) {
+      const list = (patient.matches && patient.matches[mod]) || [];
+      const valid = list.filter((item) => item.valid);
+      if (!valid.length) return null;
+      const picked = wcPickedFiles.get(`${patient.patient_key}:${mod}`);
+      if (picked) {
+        const hit = valid.find((item) => item.path === picked);
+        if (hit) return hit;
+      }
+      return valid[0];
+    }
+
+    function updateWcSubmitState() {
+      const count = wcSelectedKeys.size;
+      wcSubmitBtn.disabled = count === 0;
+      wcSubmitBtn.textContent = count > 0 ? `开始处理（已选 ${count} 例）` : '开始处理';
+    }
+
+    function renderWcSummary(summary) {
+      wcStatPatients.textContent = String(summary.patient_count || 0);
+      wcStatBreakdown.textContent = `齐全 ${summary.complete_patients || 0} · 缺失 ${summary.missing_patients || 0} · 多匹配 ${summary.ambiguous_patients || 0} · 空 ${summary.empty_patients || 0}`;
+      wcStatFiles.textContent = String(summary.matched_file_count || 0);
+      wcStatFilesSub.textContent = wcMode === 'single' ? '当前患者已匹配影像' : '所有患者合计匹配影像';
+
+      wcStatModalities.innerHTML = '';
+      const total = summary.patient_count || 0;
+      for (const mod of WC_MODS) {
+        const st = summary.by_modality?.[mod] || { active: false, matched_patients: 0, missing_patients: 0, ambiguous_patients: 0, matched_files: 0 };
+        const box = document.createElement('div');
+        box.className = 'mod-stat-item' + (st.active ? '' : ' is-inactive');
+        const head = document.createElement('div');
+        head.className = 'mod-stat-head';
+        const title = document.createElement('span');
+        title.textContent = WC_MOD_LABELS[mod];
+        const count = document.createElement('span');
+        count.className = 'mono';
+        count.textContent = st.active ? `${st.matched_patients}/${total}` : '未启用';
+        head.append(title, count);
+
+        const sub = document.createElement('span');
+        if (!st.active) {
+          sub.className = 'mod-stat-miss';
+          sub.textContent = '通配符留空';
+        } else if (st.ambiguous_patients > 0) {
+          sub.className = 'mod-stat-miss';
+          sub.textContent = `缺 ${st.missing_patients} · 多匹配 ${st.ambiguous_patients}`;
+        } else {
+          sub.className = 'mod-stat-miss' + (st.missing_patients === 0 ? ' is-zero' : '');
+          sub.textContent = st.missing_patients === 0 ? '全部齐全' : `缺失 ${st.missing_patients} 例`;
+        }
+        box.append(head, sub);
+        wcStatModalities.append(box);
+      }
+
+      const issueCount = (summary.ambiguous_patients || 0) + (summary.empty_patients || 0);
+      const filterCounts = {
+        all: summary.patient_count || 0,
+        complete: summary.complete_patients || 0,
+        missing: summary.missing_patients || 0,
+        issue: issueCount,
+      };
+      const filterLabels = { all: '全部', complete: '齐全', missing: '有缺失', issue: '多匹配/空' };
+      for (const btn of wcFilterTabs.querySelectorAll('.wc-filter-btn')) {
+        const key = btn.dataset.filter;
+        btn.textContent = `${filterLabels[key]} (${filterCounts[key] || 0})`;
+        btn.classList.toggle('active', key === wcFilter);
+      }
+    }
+
+    function renderWcTable() {
+      wcTbody.innerHTML = '';
+      if (!wcScanData || !wcPatients.length) {
+        wcResultsBox.hidden = !wcScanData;
+        updateWcSubmitState();
+        return;
+      }
+      wcResultsBox.hidden = false;
+      renderWcSummary(wcScanData.summary);
+
+      const visible = wcPatients.filter((p) => {
+        if (wcFilter === 'all') return true;
+        if (wcFilter === 'complete') return p.status === 'complete';
+        if (wcFilter === 'missing') return p.status === 'missing';
+        return p.status === 'ambiguous' || p.status === 'empty';
+      });
+
+      if (!visible.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 7;
+        td.className = 'case-empty';
+        td.textContent = '当前筛选条件下无患者记录。';
+        tr.append(td);
+        wcTbody.append(tr);
+        updateWcSubmitState();
+        return;
+      }
+
+      for (const patient of visible) {
+        const tr = document.createElement('tr');
+        tr.dataset.patientKey = patient.patient_key;
+        const rowErr = wcRowErrors.get(patient.patient_key) || '';
+        if (rowErr) tr.classList.add('is-row-error');
+        const canSelect = patient.status !== 'empty' && Boolean(patient.suggested_reference);
+        if (!canSelect) tr.classList.add('is-row-blocked');
+
+        // 1. Checkbox
+        const tdCheck = document.createElement('td');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.disabled = !canSelect;
+        cb.checked = canSelect && wcSelectedKeys.has(patient.patient_key);
+        cb.addEventListener('change', () => {
+          if (cb.checked) wcSelectedKeys.add(patient.patient_key);
+          else wcSelectedKeys.delete(patient.patient_key);
+          updateWcSubmitState();
+        });
+        tdCheck.append(cb);
+
+        // 2. Patient folder
+        const tdName = document.createElement('td');
+        const nameStrong = document.createElement('strong');
+        nameStrong.textContent = patient.label || patient.patient_key;
+        const meta = document.createElement('div');
+        meta.className = 'case-meta mono';
+        meta.textContent = `${patient.matched_file_count} 个文件`;
+        meta.title = patient.input_path;
+        tdName.append(nameStrong, meta);
+        if (patient.existing_case_manifest) {
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'quiet';
+          openBtn.textContent = '打开已有 case.json';
+          openBtn.addEventListener('click', () => openJobForLocalization(
+            { id: '', result_manifest: patient.existing_case_manifest }, openBtn,
+          ));
+          tdName.append(openBtn);
+        }
+
+        tr.append(tdCheck, tdName);
+
+        // 3-6. T1, T1ce, T2, FLAIR cells
+        for (const mod of WC_MODS) {
+          const td = document.createElement('td');
+          const active = wcScanData.summary?.by_modality?.[mod]?.active;
+          const matches = (patient.matches && patient.matches[mod]) || [];
+          if (!active) {
+            const sp = document.createElement('span');
+            sp.className = 'wc-cell-missing';
+            sp.textContent = '—';
+            td.append(sp);
+          } else if (!matches.length) {
+            const sp = document.createElement('span');
+            sp.className = 'wc-cell-missing';
+            sp.textContent = '缺失';
+            td.append(sp);
+          } else if (matches.length === 1) {
+            const item = matches[0];
+            const span = document.createElement('span');
+            span.className = 'wc-cell-file mono';
+            span.textContent = item.name;
+            span.title = item.rel_path || item.path;
+            td.append(span);
+            if (item.scan_thickness_class === 'thick') {
+              const tb = document.createElement('span');
+              tb.className = 'thickness-badge is-thick';
+              tb.textContent = `厚扫 ${item.max_spacing_mm?.toFixed(1) || ''}mm`;
+              td.append(tb);
+            }
+          } else {
+            const wrap = document.createElement('div');
+            wrap.className = 'wc-cell-ambiguous';
+            const badge = document.createElement('span');
+            badge.className = 'badge badge-warn';
+            badge.textContent = `匹配 ${matches.length} 项`;
+            const sel = document.createElement('select');
+            const cur = getPatientSelectedMatch(patient, mod);
+            for (const item of matches) {
+              const opt = document.createElement('option');
+              opt.value = item.path;
+              opt.textContent = item.name + (item.valid ? '' : ' (无效)');
+              opt.disabled = !item.valid;
+              if (cur && cur.path === item.path) opt.selected = true;
+              sel.append(opt);
+            }
+            sel.addEventListener('change', () => {
+              wcPickedFiles.set(`${patient.patient_key}:${mod}`, sel.value);
+            });
+            wrap.append(badge, sel);
+            td.append(wrap);
+          }
+          tr.append(td);
+        }
+
+        // 7. Missing / Status column
+        const tdStatus = document.createElement('td');
+        const stBadge = document.createElement('span');
+        if (patient.status === 'complete') {
+          stBadge.className = 'badge badge-live';
+          stBadge.textContent = '齐全';
+        } else if (patient.status === 'missing') {
+          stBadge.className = 'badge badge-warn';
+          stBadge.textContent = `缺 ${patient.missing_modalities.map((m) => WC_MOD_LABELS[m]).join(' / ')}`;
+        } else if (patient.status === 'ambiguous') {
+          stBadge.className = 'badge badge-warn';
+          stBadge.textContent = `多匹配 (${patient.ambiguous_modalities.map((m) => WC_MOD_LABELS[m]).join('/')})`;
+        } else {
+          stBadge.className = 'badge badge-err';
+          stBadge.textContent = '无匹配文件';
+        }
+        tdStatus.append(stBadge);
+        if (rowErr) {
+          const errDiv = document.createElement('div');
+          errDiv.className = 'import-feedback import-error';
+          errDiv.textContent = rowErr;
+          tdStatus.append(errDiv);
+        }
+        tr.append(tdStatus);
+        wcTbody.append(tr);
+      }
+      updateWcSubmitState();
+    }
+
+    for (const btn of wcFilterTabs.querySelectorAll('.wc-filter-btn')) {
+      btn.addEventListener('click', () => {
+        wcFilter = btn.dataset.filter || 'all';
+        renderWcTable();
+      });
+    }
+
+    wcSelectValidBtn.addEventListener('click', () => {
+      wcSelectedKeys = new Set(
+        wcPatients.filter((p) => p.status !== 'empty' && Boolean(p.suggested_reference)).map((p) => p.patient_key),
+      );
+      renderWcTable();
+    });
+    wcSelectNoneBtn.addEventListener('click', () => {
+      wcSelectedKeys = new Set();
+      renderWcTable();
+    });
+
+    wcScanBtn.addEventListener('click', async () => {
+      const dirPath = wcPathInput.value.trim().replace(/^"(.*)"$/, '$1');
+      if (!dirPath) {
+        setBoxFeedback(wcScanWarnings, '请先输入患者目录的本机绝对路径。', true);
+        return;
+      }
+      const patterns = {};
+      for (const mod of WC_MODS) {
+        patterns[mod] = wcPatInputs[mod].value.trim();
+      }
+      wcScanBtn.disabled = true;
+      wcRowErrors = new Map();
+      wcPickedFiles = new Map();
+      wcFilter = 'all';
+      setBoxFeedback(guidedFeedback, '');
+      setBoxFeedback(wcScanWarnings, '正在按通配符扫描目录并统计序列…');
+      try {
+        const res = await fetch('/api/pipeline/wildcard-inventory', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path: dirPath, mode: wcMode, patterns }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          wcScanData = null;
+          wcPatients = [];
+          wcResultsBox.hidden = true;
+          setBoxFeedback(wcScanWarnings, data.error || '扫描失败，请检查目录路径与通配符。', true);
+          return;
+        }
+        wcScanData = data;
+        wcPatients = Array.isArray(data.patients) ? data.patients : [];
+        wcSelectedKeys = new Set(
+          wcPatients.filter((p) => p.status !== 'empty' && Boolean(p.suggested_reference)).map((p) => p.patient_key),
+        );
+        const warns = Array.isArray(data.warnings) ? data.warnings : [];
+        if (!wcPatients.length) {
+          setBoxFeedback(
+            wcScanWarnings,
+            wcMode === 'batch' ? '该目录下未发现患者子文件夹，请检查路径或切换到「单个患者」模式。' : '目录内未匹配到符合通配符的影像文件。',
+            true,
+          );
+        } else {
+          setBoxFeedback(
+            wcScanWarnings,
+            warns.length ? `扫描完成 · 提示：${warns.join('；')}` : '',
+          );
+        }
+        renderWcTable();
+      } catch (_) {
+        setBoxFeedback(wcScanWarnings, '与本机服务的连接中断。', true);
+      } finally {
+        wcScanBtn.disabled = false;
+      }
+    });
+
+    wcSubmitBtn.addEventListener('click', async () => {
+      const selectedPatients = wcPatients.filter((p) => wcSelectedKeys.has(p.patient_key));
+      if (!selectedPatients.length) {
+        setBoxFeedback(guidedFeedback, '请先勾选至少一位患者。', true);
+        return;
+      }
+      const eclareEnabled = Boolean(wcEclareCb.checked && !wcEclareCb.disabled);
+      const supersynthEnabled = Boolean(wcSupersynthCb.checked && !wcSupersynthCb.disabled);
+      const m2fEnabled = Boolean(wcM2fCb.checked && !wcM2fCb.disabled);
+      const reconEnabled = Boolean(wcReconCb.checked && !wcReconCb.disabled);
+      const mniEnabled = Boolean(wcMniCb.checked && !wcMniCb.disabled);
+      const vascEnabled = Boolean(wcVascCb.checked && !wcVascCb.disabled);
+      const pauseAfterStage1 = Boolean(wcPauseStage1Cb.checked);
+      const vascPayload = vascEnabled ? vascularSelectionPayload(wcVascMethodSelect) : {};
+
+      const items = [];
+      for (const patient of selectedPatients) {
+        const picked = {};
+        for (const mod of WC_MODS) {
+          const hit = getPatientSelectedMatch(patient, mod);
+          if (hit) picked[mod] = hit;
+        }
+        const keys = Object.keys(picked);
+        if (!keys.length) continue;
+
+        const customLabel = (wcMode === 'single' && wcNameInput.value.trim())
+          ? wcNameInput.value.trim()
+          : (patient.label || patient.patient_key);
+
+        const modalities = {};
+        for (const [mod, item] of Object.entries(picked)) {
+          modalities[mod] = { path: item.path, source_kind: 'acquired' };
+        }
+        const cfg = {
+          workflow: 'two_stage',
+          input_path: patient.input_path,
+          label: customLabel,
+          patient_key: patient.patient_key,
+          modalities,
+          reference: 'auto',
+          eclare: eclareEnabled,
+          fill_missing: supersynthEnabled || (keys.length === 1 && keys[0] === 't1ce'),
+          tumor_m2ftrans: m2fEnabled,
+          recon_all_clinical: reconEnabled,
+          vascular: vascEnabled && Boolean(modalities.t1ce),
+          mni: mniEnabled,
+          pause_after_stage1: pauseAfterStage1,
+        };
+        if (cfg.vascular) Object.assign(cfg, vascPayload);
+        items.push(cfg);
+      }
+
+      if (!items.length) {
+        setBoxFeedback(guidedFeedback, '所选患者没有可用的有效序列文件。', true);
+        return;
+      }
+
+      const outputDir = wcOutputDirInput.value.trim();
+
+      wcSubmitBtn.disabled = true;
+      wcRowErrors = new Map();
+      setBoxFeedback(guidedFeedback, `正在提交 ${items.length} 位患者至预处理队列…`);
+      try {
+        if (wcMode === 'single' && items.length === 1) {
+          const singlePayload = outputDir ? { ...items[0], output_dir: outputDir } : items[0];
+          const res = await fetch('/api/pipeline/jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(singlePayload),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            wcRowErrors.set(items[0].patient_key, data.error || '提交失败');
+            renderWcTable();
+            setBoxFeedback(guidedFeedback, data.error || '提交预处理任务失败。', true);
+            return;
+          }
+          setBoxFeedback(guidedFeedback, `任务 ${data.id || ''} 已提交至队列，完成后可点击「前往电极定位」。`);
+          await loadJobs();
+          return;
+        }
+
+        const batchPayload = {
+          batch_label: wcNameInput.value.trim(),
+          skip_invalid: Boolean(wcSkipInvalidCb.checked),
+          items,
+        };
+        if (outputDir) batchPayload.output_dir = outputDir;
+
+        const res = await fetch('/api/pipeline/batch-jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(batchPayload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (Array.isArray(data.errors)) {
+            for (const err of data.errors) {
+              const key = err.patient_key || items[err.index]?.patient_key;
+              if (key) wcRowErrors.set(key, err.error || '校验失败');
+            }
+            renderWcTable();
+          }
+          setBoxFeedback(guidedFeedback, data.error || '批量提交失败，请检查标红行。', true);
+          return;
+        }
+        const okCount = Array.isArray(data.submitted) ? data.submitted.length : 0;
+        const skipCount = Array.isArray(data.errors) ? data.errors.length : 0;
+        if (skipCount) {
+          for (const err of data.errors) {
+            const key = err.patient_key || items[err.index]?.patient_key;
+            if (key) wcRowErrors.set(key, err.error || '已跳过');
+          }
+          renderWcTable();
+        }
+        setBoxFeedback(
+          guidedFeedback,
+          skipCount
+            ? `已入队 ${okCount} 例，跳过 ${skipCount} 例异常患者。`
+            : `批次已提交，共 ${okCount} 例加入预处理队列。`,
+        );
+        await loadJobs();
+      } catch (_) {
+        setBoxFeedback(guidedFeedback, '与本机服务的连接中断。', true);
+      } finally {
+        updateWcSubmitState();
+      }
+    });
+
+    function renderCapabilities() {
+      const prevContainer = containerSelect.value;
+      stepsBox.innerHTML = '';
+      for (const step of currentCapabilities.steps) {
+        if (['supersynth', 'eclare', 'recon_all_clinical'].includes(step.id)) {
+          continue;
+        }
+        if (!(step.id in savedStepState)) {
+          savedStepState[step.id] = Boolean(
+            step.available && (step.id === 'envelope' || step.id === 'publish' || step.id === 'brain_extract'),
+          );
+        }
+        const label = document.createElement('label');
+        label.className = 'step-chip' + (step.available ? '' : ' is-unavailable');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.name = 'pipeline-step';
+        cb.value = step.id;
+        cb.disabled = !step.available;
+        cb.checked = Boolean(step.available && savedStepState[step.id]);
+        cb.addEventListener('change', () => {
+          userManuallyToggled.add(step.id);
+          savedStepState[step.id] = cb.checked;
+          syncAutoStepsFromSelection(false);
+        });
+        const title = document.createElement('span');
+        title.textContent = step.label || STAGE_LABELS[step.id] || step.id;
+        label.append(cb, title);
+        if (step.reason) {
+          const reason = document.createElement('span');
+          reason.className = 'step-reason';
+          reason.textContent = `（${step.reason}）`;
+          label.append(reason);
+        }
+        stepsBox.append(label);
+      }
+      containerSelect.innerHTML = '<option value="">自动选用已运行容器（M2FTrans GPU + Neurodesktop 按阶段协同）</option>';
+      const running = [];
+      for (const c of currentCapabilities.containers) {
+        const name = c.name || c.id || '';
+        if (!name) continue;
+        const opt = document.createElement('option');
+        opt.value = name;
+        const stateText = c.running ? '运行中' : (c.state || '未运行');
+        const roleParts = [];
+        if (c.m2ftrans_available) {
+          roleParts.push(c.m2ftrans_gpu ? `M2FTrans GPU: ${c.m2ftrans_gpu}` : 'M2FTrans GPU');
+        }
+        if (c.supersynth_available) roleParts.push('SuperSynth');
+        if (c.dicom_available || c.dcm2niix_available) roleParts.push('支持 DICOM');
+        if (c.flirt_available) roleParts.push('FSL FLIRT');
+        const roleText = roleParts.length ? ` · ${roleParts.join(' / ')}` : '';
+        opt.textContent = `${name} (${c.image || 'container'} · ${stateText}${roleText})`;
+        containerSelect.append(opt);
+        if (c.running) running.push(name);
+      }
+      if (prevContainer && [...containerSelect.options].some((o) => o.value === prevContainer)) {
+        containerSelect.value = prevContainer;
+      }
+      const readyProviders = [];
+      for (const [capId, info] of Object.entries(currentCapabilities.providers || {})) {
+        if (info && info.available && info.provider) {
+          const lbl = formatProviderLabel(info.provider);
+          if (lbl && !readyProviders.includes(lbl)) readyProviders.push(lbl);
+        }
+      }
+      if (readyProviders.length && running.length) {
+        containerNote.textContent = `已就绪执行源：${readyProviders.join(', ')} · 已运行容器：${running.join(', ')}`;
+      } else if (readyProviders.length) {
+        containerNote.textContent = `已就绪一次性镜像/适配器：${readyProviders.join(', ')}（按阶段自动调度）`;
+      } else if (running.length) {
+        containerNote.textContent = `检测到已运行容器：${running.join(', ')}（自动模式下由已运行容器按阶段协同执行）`;
+      } else {
+        containerNote.textContent = '未检测到可用的统一镜像或运行中容器，请先通过 docker compose 构建/拉取镜像或启动兼容容器。';
+      }
+      if (Array.isArray(currentCapabilities.vascular_methods) && currentCapabilities.vascular_methods.length) {
+        populateVascularMethodSelect(vascularMethodSelect, currentCapabilities.vascular_methods, true);
+        vascularMethodWrap.hidden = false;
+      } else {
+        vascularMethodWrap.hidden = true;
+      }
+      syncAutoStepsFromSelection(false);
+    }
+
+    guidedRefreshCapsBtn.addEventListener('click', loadCapabilities);
+    refreshCapsBtn.addEventListener('click', loadCapabilities);
+    if (guidedRuntimeCfgBtn) {
+      guidedRuntimeCfgBtn.addEventListener('click', () => {
+        setRuntimePanelOpen(runtimeConfigPanel ? runtimeConfigPanel.hidden : true);
+      });
+    }
+    for (const input of Object.values(rtInputs)) {
+      if (input) input.addEventListener('input', () => { input.dataset.dirty = '1'; });
+    }
+    if (runtimeConfigForm) {
+      runtimeConfigForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const payload = {};
+        for (const [key, input] of Object.entries(rtInputs)) {
+          if (input) payload[key] = input.value.trim();
+        }
+        if (rtSaveBtn) {
+          rtSaveBtn.disabled = true;
+          rtSaveBtn.textContent = '保存并检测中…';
+        }
+        setBoxFeedback(runtimeConfigFeedback, '正在保存配置并重新探测运行环境…', false);
+        try {
+          const res = await fetch('/api/pipeline/runtime-config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            setBoxFeedback(runtimeConfigFeedback, data.error || '保存运行配置失败。', true);
+            return;
+          }
+          if (data.capabilities) {
+            applyCapabilitiesPayload({ ...data.capabilities, runtime: data.runtime || data.capabilities.runtime }, true);
+          } else if (data.runtime) {
+            renderRuntimeConfig(data.runtime, true);
+          }
+          setBoxFeedback(runtimeConfigFeedback, '已保存并完成运行环境重检。', false);
+        } catch (_) {
+          setBoxFeedback(runtimeConfigFeedback, '与本机服务的连接中断。', true);
+        } finally {
+          if (rtSaveBtn) {
+            rtSaveBtn.disabled = false;
+            rtSaveBtn.textContent = '保存并重新检测';
+          }
+        }
+      });
+    }
+    m2fResultsInput.addEventListener('input', () => syncAutoStepsFromSelection(false));
+    m2fResultsInput.addEventListener('change', () => syncAutoStepsFromSelection(false));
+
+    function isTumorM2fStepActive(hasM2fResults) {
+      if (hasM2fResults) return false;
+      const stepInfo = currentCapabilities.steps.find((s) => s.id === 'tumor_m2ftrans');
+      const cb = stepsBox.querySelector('input[name="pipeline-step"][value="tumor_m2ftrans"]');
+      const capAvailable = stepInfo ? Boolean(stepInfo.available) : Boolean(cb && !cb.disabled);
+      return capAvailable && Boolean(savedStepState.tumor_m2ftrans);
+    }
+
+    function syncAutoStepsFromSelection(fromModalityChange = false) {
+      const m2ftransResults = m2fResultsInput.value.trim();
+      const hasM2fResults = Boolean(m2ftransResults);
+      const clearedM2fResults = lastHadM2fResults && !hasM2fResults;
+      lastHadM2fResults = hasM2fResults;
+      const hasTumorM2fStep = isTumorM2fStepActive(hasM2fResults);
+      const m2fHandlesMasks = hasM2fResults || hasTumorM2fStep;
+
+      if (m2fResultsNote) {
+        if (hasM2fResults) {
+          m2fResultsNote.hidden = false;
+          m2fResultsNote.textContent =
+            '已指定已有 M2FTrans 结果目录：将直接复用原始空间脑掩膜与肿瘤分割（不再重复运行 HD-BET），提交时自动跳过 brain_extract 与 tumor_m2ftrans，并忽略单独选择的脑掩膜/肿瘤掩膜；请确保「定位参考 (native)」与 M2FTrans 配准中心一致。';
+        } else if (hasTumorM2fStep) {
+          m2fResultsNote.hidden = false;
+          m2fResultsNote.textContent =
+            '已选择肿瘤分割 (M2FTrans)：以所选「定位参考 (native)」作为配准中心，在已运行的 M2FTrans GPU 容器内单次运行 HD-BET 脑提取、多模态配准与肿瘤分割；无需本机脑提取与 FLIRT 个体配准，单独传入的脑掩膜/肿瘤掩膜将在提交时自动忽略。';
+        } else {
+          m2fResultsNote.hidden = true;
+          m2fResultsNote.textContent = '';
+        }
+      }
+
+      const rows = [...invTbody.querySelectorAll('tr')];
+      let hasDicom = false;
+      let hasBrainMask = false;
+      let countModalities = 0;
+      for (const tr of rows) {
+        const idx = Number(tr.dataset.index);
+        const item = inventoriedItems[idx];
+        const modSelect = tr.querySelector('select[data-field="modality"]');
+        const mod = modSelect?.value || '';
+        const fmt = tr.dataset.format || '';
+        if (modSelect) {
+          for (const opt of MODALITY_OPTIONS) {
+            if (opt.value !== 'brain_mask' && opt.value !== 'tumor_mask') continue;
+            const optEl = modSelect.querySelector(`option[value="${opt.value}"]`);
+            if (optEl) {
+              optEl.textContent = hasM2fResults
+                ? `${opt.label}（由 M2FTrans 结果目录接管，提交时忽略）`
+                : (hasTumorM2fStep
+                  ? `${opt.label}（由 M2FTrans 容器生成，提交时忽略）`
+                  : opt.label);
+            }
+          }
+        }
+        const tdWarn = tr.querySelector('.inventory-warn');
+        if (tdWarn && item) {
+          const baseWarns = Array.isArray(item.warnings) ? [...item.warnings] : [];
+          if (hasM2fResults && (mod === 'brain_mask' || mod === 'tumor_mask')) {
+            baseWarns.push('已指定 M2FTrans 结果目录，此掩膜项将在提交时自动忽略');
+          } else if (hasTumorM2fStep && (mod === 'brain_mask' || mod === 'tumor_mask')) {
+            baseWarns.push('已选择 M2FTrans 肿瘤分割，此单独掩膜项将在提交时自动忽略');
+          }
+          tdWarn.textContent = baseWarns.length ? baseWarns.join('；') : '—';
+        }
+        if (!mod) continue;
+        if (m2fHandlesMasks && (mod === 'brain_mask' || mod === 'tumor_mask')) continue;
+        if (['t1', 't1ce', 't2', 'flair'].includes(mod)) countModalities += 1;
+        if (fmt === 'dicom') hasDicom = true;
+        if (mod === 'brain_mask') hasBrainMask = true;
+      }
+
+      if (fromModalityChange) {
+        if (hasDicom && !userManuallyToggled.has('dicom_convert')) {
+          savedStepState.dicom_convert = true;
+        }
+        if (countModalities > 1 && !userManuallyToggled.has('register')) {
+          savedStepState.register = true;
+        }
+        if (hasBrainMask && !userManuallyToggled.has('brain_extract')) {
+          savedStepState.brain_extract = false;
+        }
+      }
+      if (clearedM2fResults && !hasBrainMask && !userManuallyToggled.has('brain_extract')) {
+        savedStepState.brain_extract = true;
+      }
+
+      for (const cb of stepsBox.querySelectorAll('input[name="pipeline-step"]')) {
+        const stepInfo = currentCapabilities.steps.find((s) => s.id === cb.value);
+        const capAvailable = stepInfo ? Boolean(stepInfo.available) : false;
+        const chip = cb.closest('.step-chip');
+        let reasonEl = chip ? chip.querySelector('.step-reason') : null;
+        if (hasM2fResults && (cb.value === 'brain_extract' || cb.value === 'tumor_m2ftrans')) {
+          cb.checked = false;
+          cb.disabled = true;
+          if (chip) {
+            if (!reasonEl) {
+              reasonEl = document.createElement('span');
+              reasonEl.className = 'step-reason';
+              chip.append(reasonEl);
+            }
+            reasonEl.textContent = '（已由 M2FTrans 结果目录提供，无需运行）';
+          }
+          continue;
+        }
+        if (hasTumorM2fStep && (cb.value === 'brain_extract' || cb.value === 'register')) {
+          cb.checked = false;
+          cb.disabled = true;
+          if (chip) {
+            if (!reasonEl) {
+              reasonEl = document.createElement('span');
+              reasonEl.className = 'step-reason';
+              chip.append(reasonEl);
+            }
+            reasonEl.textContent = cb.value === 'brain_extract'
+              ? '（由 M2FTrans 容器内部单次运行 HD-BET，无需本机脑提取）'
+              : '（由 M2FTrans 容器内部配准提供，无需 FLIRT 个体配准）';
+          }
+          continue;
+        }
+        cb.disabled = !capAvailable;
+        cb.checked = Boolean(capAvailable && savedStepState[cb.value]);
+        if (chip) {
+          chip.classList.toggle('is-unavailable', !capAvailable);
+          if (stepInfo && stepInfo.reason) {
+            if (!reasonEl) {
+              reasonEl = document.createElement('span');
+              reasonEl.className = 'step-reason';
+              chip.append(reasonEl);
+            }
+            reasonEl.textContent = `（${stepInfo.reason}）`;
+          } else if (reasonEl) {
+            reasonEl.remove();
+          }
+        }
+      }
+    }
+
+    function renderInventoryTable(items) {
+      invTbody.innerHTML = '';
+      if (!items.length) {
+        invConfirmBox.hidden = true;
+        return;
+      }
+      invConfirmBox.hidden = false;
+      let defaultRefAssigned = false;
+      items.forEach((item, idx) => {
+        const tr = document.createElement('tr');
+        tr.dataset.index = String(idx);
+        tr.dataset.format = item.format || '';
+
+        const tdName = document.createElement('td');
+        const strong = document.createElement('strong');
+        strong.textContent = item.label || item.description || item.path || item.id;
+        const sub = document.createElement('div');
+        sub.className = 'case-meta mono';
+        sub.textContent = item.series_uid ? `UID: ${item.series_uid}` : (item.path || '');
+        tdName.append(strong, sub);
+
+        const tdFmt = document.createElement('td');
+        tdFmt.className = 'mono';
+        const fmtParts = [(item.format || 'unknown').toUpperCase()];
+        if (item.scan_date) fmtParts.push(item.scan_date);
+        tdFmt.textContent = fmtParts.join(' · ');
+
+        const tdShape = document.createElement('td');
+        tdShape.className = 'mono';
+        const shapeStr = Array.isArray(item.shape) ? item.shape.join('×') : '—';
+        const spStr = Array.isArray(item.spacing)
+          ? item.spacing.map((v) => (typeof v === 'number' ? v.toFixed(2) : v)).join('×')
+          : '—';
+        tdShape.textContent = `${shapeStr} / ${spStr}`;
+        if (item.scan_thickness_class === 'thin' || item.scan_thickness_class === 'thick') {
+          const tBadge = document.createElement('span');
+          tBadge.className = `thickness-badge is-${item.scan_thickness_class}`;
+          tBadge.textContent = item.scan_thickness_class === 'thick' ? '厚扫 >2mm' : '薄扫';
+          if (item.scan_thickness_class === 'thick') {
+            tBadge.title = '最大体素间距 > 2 mm，可考虑先经 ECLARE 独立超分或按需重采样';
+          }
+          tdShape.append(tBadge);
+        }
+
+        const tdMod = document.createElement('td');
+        const modSelect = document.createElement('select');
+        modSelect.dataset.field = 'modality';
+        for (const opt of MODALITY_OPTIONS) {
+          const o = document.createElement('option');
+          o.value = opt.value;
+          o.textContent = opt.label;
+          if ((item.modality || '') === opt.value) o.selected = true;
+          modSelect.append(o);
+        }
+        tdMod.append(modSelect);
+
+        const tdSource = document.createElement('td');
+        const srcSelect = document.createElement('select');
+        srcSelect.dataset.field = 'source_kind';
+        for (const opt of SOURCE_KIND_OPTIONS) {
+          const o = document.createElement('option');
+          o.value = opt.value;
+          o.textContent = opt.label;
+          if ((item.source_kind || 'unknown') === opt.value) o.selected = true;
+          srcSelect.append(o);
+        }
+        tdSource.append(srcSelect);
+
+        const tdRef = document.createElement('td');
+        const refRadio = document.createElement('input');
+        refRadio.type = 'radio';
+        refRadio.name = 'pipeline-reference';
+        refRadio.value = String(idx);
+        if (!defaultRefAssigned && (item.modality === 't1' || item.modality === 't1ce')) {
+          refRadio.checked = true;
+          defaultRefAssigned = true;
+        }
+        tdRef.append(refRadio);
+
+        const tdWarn = document.createElement('td');
+        tdWarn.className = 'inventory-warn';
+        tdWarn.textContent = Array.isArray(item.warnings) && item.warnings.length
+          ? item.warnings.join('；')
+          : '—';
+
+        modSelect.addEventListener('change', () => syncAutoStepsFromSelection(true));
+        tr.append(tdName, tdFmt, tdShape, tdMod, tdSource, tdRef, tdWarn);
+        invTbody.append(tr);
+      });
+      if (!defaultRefAssigned) {
+        const structuralRow = [...invTbody.querySelectorAll('tr')].find((tr) => {
+          const mod = tr.querySelector('select[data-field="modality"]')?.value || '';
+          return ['t1', 't1ce', 't2', 'flair'].includes(mod);
+        });
+        const fallbackRadio = (structuralRow || invTbody).querySelector('input[name="pipeline-reference"]');
+        if (fallbackRadio) fallbackRadio.checked = true;
+      }
+      syncAutoStepsFromSelection(true);
+    }
+
+    invScanBtn.addEventListener('click', async () => {
+      const path = invPathInput.value.trim();
+      if (!path) {
+        setBoxFeedback(pipelineFeedback, '请输入要盘点的本机目录或影像路径。', true);
+        return;
+      }
+      invScanBtn.disabled = true;
+      setBoxFeedback(pipelineFeedback, '');
+      setBoxFeedback(invWarnings, '正在盘点本机影像与 DICOM 序列…');
+      try {
+        const res = await fetch('/api/pipeline/inventory', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          invConfirmBox.hidden = true;
+          setBoxFeedback(invWarnings, data.error || '盘点路径失败，请检查本机路径。', true);
+          return;
+        }
+        inventoriedInputPath = path;
+        inventoriedItems = Array.isArray(data.items) ? data.items : [];
+        const warns = Array.isArray(data.warnings) ? data.warnings : [];
+        setBoxFeedback(
+          invWarnings,
+          warns.length
+            ? `盘点完成（共 ${inventoriedItems.length} 项）· 提示：${warns.join('；')}`
+            : `盘点完成，共发现 ${inventoriedItems.length} 个候选序列/影像。`,
+          !inventoriedItems.length && warns.length > 0,
+        );
+        renderInventoryTable(inventoriedItems);
+      } catch (_) {
+        setBoxFeedback(invWarnings, '与本机服务的连接中断。', true);
+      } finally {
+        invScanBtn.disabled = false;
+      }
+    });
+
+    pipelineSubmitBtn.addEventListener('click', async () => {
+      if (!inventoriedItems.length) {
+        setBoxFeedback(pipelineFeedback, '请先盘点本地序列。', true);
+        return;
+      }
+      const m2ftransResults = m2fResultsInput.value.trim();
+      let steps = [...stepsBox.querySelectorAll('input[name="pipeline-step"]:checked')]
+        .map((cb) => cb.value)
+        .filter((step) => step !== 'supersynth');
+      const hasTumorM2fStep = !m2ftransResults && (
+        steps.includes('tumor_m2ftrans') || isTumorM2fStepActive(false)
+      );
+      const m2fHandlesMasks = Boolean(m2ftransResults) || hasTumorM2fStep;
+      const modalities = {};
+      let referenceModality = '';
+      const rows = [...invTbody.querySelectorAll('tr')];
+      for (const tr of rows) {
+        const idx = Number(tr.dataset.index);
+        const item = inventoriedItems[idx];
+        if (!item) continue;
+        const mod = tr.querySelector('select[data-field="modality"]')?.value || '';
+        const sourceKind = tr.querySelector('select[data-field="source_kind"]')?.value || 'unknown';
+        const isRef = tr.querySelector('input[name="pipeline-reference"]')?.checked || false;
+        if (!mod) {
+          if (isRef) {
+            setBoxFeedback(pipelineFeedback, '所选定位参考序列必须指定一个有效模态（如 T1 或 T1ce）。', true);
+            return;
+          }
+          continue;
+        }
+        if (m2fHandlesMasks && (mod === 'brain_mask' || mod === 'tumor_mask')) {
+          if (isRef) {
+            setBoxFeedback(
+              pipelineFeedback,
+              m2ftransResults
+                ? '使用已有 M2FTrans 结果目录时，定位参考序列须为与 M2FTrans 配准中心一致的原始结构模态（如 T1 或 T1ce），不能选择脑掩膜或肿瘤掩膜。'
+                : '选择 M2FTrans 肿瘤分割时，定位参考序列须为结构模态（如 T1、T1ce、T2 或 FLAIR），不能选择脑掩膜或肿瘤掩膜。',
+              true,
+            );
+            return;
+          }
+          continue;
+        }
+        if (modalities[mod]) {
+          setBoxFeedback(pipelineFeedback, `模态 ${mod} 被重复分配给多个序列，请确保每个模态唯一。`, true);
+          return;
+        }
+        if (sourceKind === 'unknown' && ['t1', 't1ce', 't2', 'flair'].includes(mod)) {
+          setBoxFeedback(pipelineFeedback, `请为已选模态 ${mod.toUpperCase()} 确认原始来源（实采序列或合成序列）。`, true);
+          return;
+        }
+        if (item.format === 'dicom') {
+          modalities[mod] = {
+            id: item.id,
+            path: item.id,
+            source_kind: sourceKind,
+          };
+        } else {
+          modalities[mod] = {
+            path: item.path || item.id,
+            source_kind: sourceKind,
+          };
+        }
+        if (isRef) {
+          referenceModality = mod;
+        }
+      }
+      if (!Object.keys(modalities).length) {
+        setBoxFeedback(pipelineFeedback, '请至少确认一个影像模态后再提交任务。', true);
+        return;
+      }
+      if (!referenceModality) {
+        referenceModality = modalities.t1
+          ? 't1'
+          : (modalities.t1ce
+            ? 't1ce'
+            : (['t2', 'flair'].find((k) => Boolean(modalities[k])) || Object.keys(modalities)[0]));
+      }
+      if (!['t1', 't1ce', 't2', 'flair'].includes(referenceModality)) {
+        setBoxFeedback(pipelineFeedback, '所选定位参考序列必须为结构模态（T1、T1ce、T2 或 FLAIR）。', true);
+        return;
+      }
+      if (m2ftransResults) {
+        delete modalities.brain_mask;
+        delete modalities.tumor_mask;
+        steps = steps.filter((step) => step !== 'brain_extract' && step !== 'tumor_m2ftrans');
+      } else if (hasTumorM2fStep) {
+        delete modalities.brain_mask;
+        delete modalities.tumor_mask;
+        steps = steps.filter((step) => step !== 'brain_extract' && step !== 'register');
+      }
+      const config = {
+        input_path: inventoriedInputPath || invPathInput.value.trim(),
+        modalities,
+        reference: referenceModality,
+        steps,
+      };
+      if (m2ftransResults) {
+        config.m2ftrans_results = m2ftransResults;
+      }
+      if (steps.includes('vascular') && vascularMethodSelect.value) {
+        Object.assign(config, vascularSelectionPayload(vascularMethodSelect));
+      }
+      const label = invLabelInput.value.trim();
+      if (label) config.label = label;
+      const container = containerSelect.value.trim();
+      if (container) config.container = container;
+
+      pipelineSubmitBtn.disabled = true;
+      setBoxFeedback(pipelineFeedback, '正在校验配置并提交后台处理任务…');
+      try {
+        const res = await fetch('/api/pipeline/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(config),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setBoxFeedback(pipelineFeedback, data.error || '提交后台任务失败，请检查所选阶段与序列配置。', true);
+          return;
+        }
+        setBoxFeedback(pipelineFeedback, `任务 ${data.id || ''} 已提交，可在上方预处理任务队列查看进度。`);
+        await loadJobs();
+      } catch (_) {
+        setBoxFeedback(pipelineFeedback, '与本机服务的连接中断。', true);
+      } finally {
+        pipelineSubmitBtn.disabled = false;
+      }
+    });
+
+    async function openJobForLocalization(job, triggerBtn) {
+      if (triggerBtn) triggerBtn.disabled = true;
+      setBoxFeedback(guidedFeedback, `正在启动病例 ${job.id || ''} 的三维电极定位工作台…`);
+      try {
+        if (job.id && /^[0-9a-f]{12}$/.test(job.id)) {
+          const openRes = await fetch(`/open/${encodeURIComponent(job.id)}`, { method: 'POST' });
+          if (openRes.status !== 404) {
+            const openData = await openRes.json().catch(() => ({}));
+            if (openRes.ok && openData.url) {
+              window.location.assign(openData.url);
+              return;
+            }
+            setBoxFeedback(guidedFeedback, openData.error || '启动电极定位工作台失败。', true);
+            return;
+          }
+        }
+        if (job.result_manifest) {
+          const regRes = await fetch('/api/pipeline/register-case', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ manifest_path: job.result_manifest, open: true }),
+          });
+          const regData = await regRes.json().catch(() => ({}));
+          if (regRes.ok && regData.url) {
+            window.location.assign(regData.url);
+            return;
+          }
+          setBoxFeedback(
+            guidedFeedback,
+            regData.open_error || regData.error || '无法打开病例包，请前往「电极定位」页重试。',
+            true,
+          );
+          return;
+        }
+        window.location.assign('/localize');
+      } catch (_) {
+        setBoxFeedback(guidedFeedback, '与本机服务的连接中断。', true);
+      } finally {
+        if (triggerBtn) triggerBtn.disabled = false;
+      }
+    }
+
+    async function loadJobs() {
+      try {
+        const res = await fetch('/api/pipeline/jobs', { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) return;
+        const jobs = Array.isArray(data) ? data : (Array.isArray(data.jobs) ? data.jobs : []);
+        renderJobs(jobs);
+        const hasActive = jobs.some((j) => ['queued', 'running', 'cancelling'].includes(j.state));
+        if (hasActive && jobsPollTimer === null) {
+          jobsPollTimer = setInterval(loadJobs, 1500);
+        } else if (!hasActive && jobsPollTimer !== null) {
+          clearInterval(jobsPollTimer);
+          jobsPollTimer = null;
+        }
+      } catch (_) {}
+    }
+
+    function parseTqdmSegment(segment) {
+      const m = segment.match(/^(.*?)\b(\d{1,3})%\|[^|\n]*\|\s*([0-9.,A-Za-z/?]+)(?:\s*\[([^\]]*)\])?(.*)$/);
+      if (!m) return null;
+      const prefix = (m[1] || '').replace(/[:\s]+$/, '').trim();
+      const pct = Math.max(0, Math.min(100, Number(m[2])));
+      const count = (m[3] || '').trim();
+      const bracket = (m[4] || '').trim();
+      const extra = (m[5] || '').trim();
+      let elapsed = '';
+      let eta = '';
+      let rate = '';
+      let loss = '';
+      if (bracket) {
+        const parts = bracket.split(',').map((s) => s.trim()).filter(Boolean);
+        for (const p of parts) {
+          if (p.includes('<')) {
+            const [e1, e2] = p.split('<');
+            elapsed = (e1 || '').trim();
+            eta = (e2 || '').trim();
+          } else if (/^loss\s*=/i.test(p)) {
+            loss = p;
+          } else if (!rate && (p.includes('/s') || p.includes('s/it'))) {
+            rate = p;
+          } else if (!elapsed && /^\d+:\d+/.test(p)) {
+            elapsed = p;
+          }
+        }
+      }
+      if (!loss && extra) {
+        const lm = extra.match(/loss\s*=\s*[^\s,\]]+/i);
+        if (lm) loss = lm[0];
+      }
+      const metaParts = [];
+      if (elapsed) metaParts.push(`已用 ${elapsed}`);
+      if (eta && eta !== '?') metaParts.push(`剩余 ${eta}`);
+      if (rate) metaParts.push(rate);
+      if (loss) metaParts.push(loss);
+      const label = prefix ? `${prefix} · ${pct}%` : `${pct}%`;
+      const summaryLine = `[进度] ${label} · ${count}${metaParts.length ? ` · ${metaParts.join(' · ')}` : ''}`;
+      return { prefix, pct, count, elapsed, eta, rate, loss, metaText: metaParts.join(' · '), summaryLine };
+    }
+
+    function formatJobLog(raw) {
+      if (!raw) return { text: '', latestProgress: null, lastMeaningful: '', lineCount: 0 };
+      const cleaned = String(raw)
+        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .replace(/\r\n/g, '\n');
+      const out = [];
+      let latestProgress = null;
+      let lastMeaningful = '';
+      let lastWasProgress = false;
+
+      for (const rawLine of cleaned.split('\n')) {
+        const crParts = rawLine.split('\r');
+        const subSegments = [];
+        for (const part of crParts) {
+          const trimmed = part.trim();
+          if (!trimmed) continue;
+          // Split multiple tqdm frames accidentally glued onto the same line
+          const glued = trimmed.split(/(?=(?:^|\s)\d{1,3}%\|)/);
+          for (const seg of glued) {
+            const s = seg.trim();
+            if (s) subSegments.push(s);
+          }
+        }
+        for (const seg of subSegments) {
+          const prog = parseTqdmSegment(seg);
+          if (prog) {
+            latestProgress = prog;
+            if (lastWasProgress && out.length) {
+              out[out.length - 1] = prog.summaryLine;
+            } else {
+              out.push(prog.summaryLine);
+              lastWasProgress = true;
+            }
+            continue;
+          }
+          // Skip orphaned half-bars left from log_tail slicing at 12 KB boundary
+          if (/^[█▉▊▋▌▍▎▏\s|]+$/.test(seg) || /^\|[█▉▊▋▌▍▎▏\s]*\|?$/.test(seg)) {
+            continue;
+          }
+          lastWasProgress = false;
+          if (!out.length || out[out.length - 1] !== seg) {
+            out.push(seg);
+          }
+          lastMeaningful = seg;
+        }
+      }
+      return {
+        text: out.join('\n'),
+        latestProgress,
+        lastMeaningful,
+        lineCount: out.length,
+      };
+    }
+
+    function buildJobCard(job, openLogs) {
+      const card = document.createElement('div');
+      card.className = 'job-card';
+
+      const head = document.createElement('div');
+      head.className = 'job-head';
+
+      const info = document.createElement('div');
+      info.className = 'case-info';
+      const titleStrong = document.createElement('strong');
+      titleStrong.textContent = job.label ? job.label : `任务 ${job.id}`;
+      const idSpan = document.createElement('span');
+      idSpan.className = 'case-meta mono';
+      idSpan.textContent = job.id;
+      const st = STATE_LABELS[job.state] || { text: job.state || '未知', cls: 'badge' };
+      const badge = document.createElement('span');
+      badge.className = st.cls;
+      badge.textContent = st.text;
+      info.append(titleStrong, idSpan, badge);
+
+      if (job.workflow === 'two_stage') {
+        const wfBadge = document.createElement('span');
+        wfBadge.className = 'badge';
+        wfBadge.textContent = '两阶段流程';
+        info.append(wfBadge);
+      } else if (job.workflow === 't1ce_supersynth') {
+        const wfBadge = document.createElement('span');
+        wfBadge.className = 'badge';
+        wfBadge.textContent = 'T1ce+SuperSynth';
+        info.append(wfBadge);
+      } else if (job.workflow === 'multi_sequence') {
+        const wfBadge = document.createElement('span');
+        wfBadge.className = 'badge';
+        wfBadge.textContent = '多序列定稿';
+        info.append(wfBadge);
+      }
+
+      if (Array.isArray(job.vascular_methods) && job.vascular_methods.length) {
+        const vBadge = document.createElement('span');
+        vBadge.className = 'badge badge-vasc';
+        vBadge.textContent = job.vascular_methods.length > 1
+          ? `血管 ${job.vascular_methods.length} 算法对比`
+          : `血管: ${job.vascular_methods[0]}`;
+        vBadge.title = job.vascular_methods.join(', ');
+        info.append(vBadge);
+      }
+
+      const stageSpan = document.createElement('span');
+      stageSpan.className = 'case-meta';
+      const stageText = STAGE_LABELS[job.stage] || job.stage || '';
+      stageSpan.textContent = job.state === 'succeeded'
+        ? '病例包已就绪'
+        : (job.state === 'awaiting_qc'
+          ? '第一步定稿完成，待人工复核后继续第二步'
+          : (stageText ? `当前阶段：${stageText}` : ''));
+      if (stageSpan.textContent) info.append(stageSpan);
+      if (job.state === 'awaiting_qc' && job.stage1_dir) {
+        const s1Span = document.createElement('span');
+        s1Span.className = 'case-meta mono';
+        s1Span.textContent = `定稿目录：${job.stage1_dir}`;
+        s1Span.title = job.stage1_dir;
+        info.append(s1Span);
+      } else if (job.output_dir && !job.batch_id) {
+        const outSpan = document.createElement('span');
+        outSpan.className = 'case-meta mono';
+        outSpan.textContent = `输出：${job.output_dir}`;
+        outSpan.title = job.output_dir;
+        info.append(outSpan);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'case-actions';
+      if (job.state === 'awaiting_qc') {
+        const resumeBtn = document.createElement('button');
+        resumeBtn.type = 'button';
+        resumeBtn.className = 'primary case-open-primary';
+        resumeBtn.textContent = '通过质控，继续第二步';
+        resumeBtn.addEventListener('click', () => jobAction(job.id, 'resume', resumeBtn));
+        actions.append(resumeBtn);
+      }
+      if (['queued', 'running', 'awaiting_qc'].includes(job.state)) {
+        const cancelJobBtn = document.createElement('button');
+        cancelJobBtn.type = 'button';
+        cancelJobBtn.className = 'quiet case-danger';
+        cancelJobBtn.textContent = '取消任务';
+        cancelJobBtn.addEventListener('click', () => jobAction(job.id, 'cancel', cancelJobBtn));
+        actions.append(cancelJobBtn);
+      }
+      if (['failed', 'cancelled'].includes(job.state)) {
+        const retryJobBtn = document.createElement('button');
+        retryJobBtn.type = 'button';
+        retryJobBtn.className = 'quiet';
+        retryJobBtn.textContent = '重试任务';
+        retryJobBtn.addEventListener('click', () => jobAction(job.id, 'retry', retryJobBtn));
+        actions.append(retryJobBtn);
+      }
+      if (job.result_manifest) {
+        const openLocBtn = document.createElement('button');
+        openLocBtn.type = 'button';
+        openLocBtn.className = 'primary case-open-primary';
+        openLocBtn.textContent = '前往电极定位';
+        openLocBtn.addEventListener('click', () => openJobForLocalization(job, openLocBtn));
+        const listLink = document.createElement('a');
+        listLink.className = 'quiet';
+        listLink.href = '/localize';
+        listLink.textContent = '病例列表';
+        actions.append(openLocBtn, listLink);
+      }
+      if (['succeeded', 'failed', 'cancelled', 'awaiting_qc'].includes(job.state)) {
+        const delJobBtn = document.createElement('button');
+        delJobBtn.type = 'button';
+        delJobBtn.className = 'quiet case-danger';
+        delJobBtn.textContent = '删除记录';
+        delJobBtn.addEventListener('click', () => {
+          const name = job.label || job.id;
+          if (!window.confirm(`确定删除任务「${name}」的队列记录吗？已生成的病例包文件不会被删除。`)) return;
+          jobAction(job.id, 'delete', delJobBtn);
+        });
+        actions.append(delJobBtn);
+      }
+
+      head.append(info, actions);
+      card.append(head);
+
+      if (Array.isArray(job.steps) && job.steps.length) {
+        const stepper = document.createElement('div');
+        stepper.className = 'stage-stepper';
+        const curIdx = job.steps.indexOf(job.stage);
+        job.steps.forEach((stepId, sIdx) => {
+          const pill = document.createElement('span');
+          let cls = 'stage-pill';
+          if (job.state === 'succeeded' || (curIdx >= 0 && sIdx < curIdx)) {
+            cls += ' is-done';
+          } else if (curIdx === sIdx) {
+            cls += job.state === 'failed' ? ' is-failed' : ' is-current';
+          }
+          pill.className = cls;
+          pill.textContent = STAGE_LABELS[stepId] || stepId;
+          stepper.append(pill);
+        });
+        card.append(stepper);
+      }
+
+      const parsedLog = formatJobLog(job.log_tail);
+
+      if (job.state === 'running') {
+        const metrics = document.createElement('div');
+        metrics.className = 'job-live-metrics';
+        if (parsedLog.latestProgress) {
+          const lp = parsedLog.latestProgress;
+          const left = document.createElement('span');
+          left.className = 'job-live-primary mono';
+          const pctSpan = document.createElement('span');
+          pctSpan.className = 'job-live-pct';
+          pctSpan.textContent = `${lp.pct}%`;
+          const countSpan = document.createElement('span');
+          countSpan.textContent = lp.prefix ? `${lp.prefix} · ${lp.count}` : lp.count;
+          left.append(pctSpan, countSpan);
+          const right = document.createElement('span');
+          right.className = 'job-live-meta mono';
+          right.textContent = lp.metaText;
+          metrics.append(left, right);
+        } else if (parsedLog.lastMeaningful) {
+          const statusLine = document.createElement('span');
+          statusLine.className = 'job-live-meta mono';
+          statusLine.textContent = parsedLog.lastMeaningful;
+          statusLine.title = parsedLog.lastMeaningful;
+          metrics.append(statusLine);
+        }
+        if (metrics.childNodes.length) card.append(metrics);
+
+        const bar = document.createElement('div');
+        bar.className = 'progress-bar';
+        const slide = document.createElement('span');
+        if (parsedLog.latestProgress) {
+          slide.className = 'progress-determinate';
+          slide.style.width = `${Math.max(2, parsedLog.latestProgress.pct)}%`;
+        } else {
+          slide.className = 'progress-indeterminate';
+        }
+        bar.append(slide);
+        card.append(bar);
+      }
+      if (job.error) {
+        const errP = document.createElement('p');
+        errP.className = 'import-feedback import-error';
+        errP.textContent = `错误：${job.error}`;
+        card.append(errP);
+      }
+      if (parsedLog.text) {
+        const details = document.createElement('details');
+        details.className = 'job-log-details';
+        details.dataset.jobLog = job.id;
+        details.open = openLogs.has(job.id);
+        const summary = document.createElement('summary');
+        summary.className = 'job-log-summary';
+        const sLeft = document.createElement('span');
+        sLeft.className = 'job-log-summary-left';
+        sLeft.textContent = `处理日志（${parsedLog.lineCount} 行）`;
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'quiet job-log-copy';
+        copyBtn.textContent = '复制日志';
+        copyBtn.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          navigator.clipboard?.writeText(parsedLog.text).then(() => {
+            copyBtn.textContent = '已复制';
+            setTimeout(() => { copyBtn.textContent = '复制日志'; }, 1400);
+          }).catch(() => {});
+        });
+        summary.append(sLeft, copyBtn);
+        const pre = document.createElement('pre');
+        pre.className = 'import-log job-log-pre mono';
+        pre.textContent = parsedLog.text;
+        details.append(summary, pre);
+        if (details.open) {
+          requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
+        }
+        details.addEventListener('toggle', () => {
+          if (details.open) {
+            requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
+          }
+        });
+        card.append(details);
+      }
+      return card;
+    }
+
+    function renderJobs(jobs) {
+      const openLogs = new Set(Array.from(jobsListBox.querySelectorAll('details[open][data-job-log]'),
+        (details) => details.dataset.jobLog));
+      jobsListBox.innerHTML = '';
+      if (!jobs.length) {
+        const empty = document.createElement('p');
+        empty.className = 'case-empty';
+        empty.textContent = '暂无预处理任务。';
+        jobsListBox.append(empty);
+        return;
+      }
+
+      // Preserve order of first appearance while grouping jobs sharing batch_id
+      const groups = [];
+      const batchMap = new Map();
+      for (const job of jobs) {
+        if (job.batch_id) {
+          if (!batchMap.has(job.batch_id)) {
+            const entry = { kind: 'batch', batch_id: job.batch_id, batch_label: job.batch_label || '', jobs: [] };
+            batchMap.set(job.batch_id, entry);
+            groups.push(entry);
+          }
+          const entry = batchMap.get(job.batch_id);
+          if (!entry.batch_label && job.batch_label) entry.batch_label = job.batch_label;
+          entry.jobs.push(job);
+        } else {
+          groups.push({ kind: 'single', job });
+        }
+      }
+
+      for (const entry of groups) {
+        if (entry.kind === 'single') {
+          jobsListBox.append(buildJobCard(entry.job, openLogs));
+          continue;
+        }
+        const bJobs = entry.jobs;
+        const total = bJobs.length;
+        const done = bJobs.filter((j) => j.state === 'succeeded').length;
+        const running = bJobs.filter((j) => ['running', 'cancelling'].includes(j.state)).length;
+        const queued = bJobs.filter((j) => j.state === 'queued').length;
+        const awaiting = bJobs.filter((j) => j.state === 'awaiting_qc').length;
+        const failed = bJobs.filter((j) => j.state === 'failed').length;
+        const cancelled = bJobs.filter((j) => j.state === 'cancelled').length;
+        const pct = total ? Math.round(((done + failed + cancelled + awaiting * 0.5) / total) * 100) : 0;
+
+        const groupCard = document.createElement('div');
+        groupCard.className = 'batch-group-card';
+        groupCard.dataset.batchId = entry.batch_id;
+
+        const bHead = document.createElement('div');
+        bHead.className = 'batch-group-head';
+
+        const bInfo = document.createElement('div');
+        bInfo.className = 'case-info';
+        const bTitle = document.createElement('strong');
+        bTitle.textContent = entry.batch_label || `批量任务 ${entry.batch_id}`;
+        const bId = document.createElement('span');
+        bId.className = 'case-meta mono';
+        bId.textContent = entry.batch_id;
+        bInfo.append(bTitle, bId);
+
+        const batchOutputDir = bJobs.find((j) => j.output_dir)?.output_dir || '';
+        if (batchOutputDir) {
+          const bOut = document.createElement('span');
+          bOut.className = 'case-meta mono';
+          bOut.textContent = `输出：${batchOutputDir}`;
+          bOut.title = batchOutputDir;
+          bInfo.append(bOut);
+        }
+
+        const summarySpecs = [[`已完成 ${done}/${total}`, done === total ? 'badge badge-live' : 'badge']];
+        if (running) summarySpecs.push([`运行中 ${running}`, 'badge badge-live']);
+        if (queued) summarySpecs.push([`排队 ${queued}`, 'badge']);
+        if (awaiting) summarySpecs.push([`待复核 ${awaiting}`, 'badge badge-warn']);
+        if (failed) summarySpecs.push([`失败 ${failed}`, 'badge badge-err']);
+        if (cancelled) summarySpecs.push([`已取消 ${cancelled}`, 'badge badge-warn']);
+        for (const [text, cls] of summarySpecs) {
+          const sp = document.createElement('span');
+          sp.className = cls;
+          sp.textContent = text;
+          bInfo.append(sp);
+        }
+
+        const bActions = document.createElement('div');
+        bActions.className = 'case-actions';
+        if (awaiting) {
+          const resumeBatchBtn = document.createElement('button');
+          resumeBatchBtn.type = 'button';
+          resumeBatchBtn.className = 'primary case-open-primary';
+          resumeBatchBtn.textContent = '整批继续第二步';
+          resumeBatchBtn.addEventListener('click', () => batchAction(entry.batch_id, 'resume', resumeBatchBtn));
+          bActions.append(resumeBatchBtn);
+        }
+        if (running || queued || awaiting) {
+          const cancelBatchBtn = document.createElement('button');
+          cancelBatchBtn.type = 'button';
+          cancelBatchBtn.className = 'quiet case-danger';
+          cancelBatchBtn.textContent = '整批取消';
+          cancelBatchBtn.addEventListener('click', () => batchAction(entry.batch_id, 'cancel', cancelBatchBtn));
+          bActions.append(cancelBatchBtn);
+        }
+        if (failed || cancelled) {
+          const retryBatchBtn = document.createElement('button');
+          retryBatchBtn.type = 'button';
+          retryBatchBtn.className = 'quiet';
+          retryBatchBtn.textContent = '重试失败项';
+          retryBatchBtn.addEventListener('click', () => batchAction(entry.batch_id, 'retry', retryBatchBtn));
+          bActions.append(retryBatchBtn);
+        }
+        if (!running && !queued) {
+          const delBatchBtn = document.createElement('button');
+          delBatchBtn.type = 'button';
+          delBatchBtn.className = 'quiet case-danger';
+          delBatchBtn.textContent = '删除批次';
+          delBatchBtn.addEventListener('click', () => {
+            const name = entry.batch_label || entry.batch_id;
+            if (!window.confirm(`确定删除批次「${name}」的全部 ${total} 条队列记录吗？已生成的病例包文件不会被删除。`)) return;
+            batchAction(entry.batch_id, 'delete', delBatchBtn);
+          });
+          bActions.append(delBatchBtn);
+        }
+
+        bHead.append(bInfo, bActions);
+        groupCard.append(bHead);
+
+        const track = document.createElement('div');
+        track.className = 'batch-progress-track';
+        const fill = document.createElement('div');
+        fill.className = 'batch-progress-fill';
+        fill.style.width = `${pct}%`;
+        track.append(fill);
+        groupCard.append(track);
+
+        const listWrap = document.createElement('div');
+        listWrap.className = 'batch-group-jobs';
+        for (const job of bJobs) {
+          listWrap.append(buildJobCard(job, openLogs));
+        }
+        groupCard.append(listWrap);
+        jobsListBox.append(groupCard);
+      }
+    }
+
+    async function batchAction(batchId, action, btn) {
+      btn.disabled = true;
+      try {
+        const res = await fetch(`/api/pipeline/batches/${encodeURIComponent(batchId)}/${action}`, {
+          method: 'POST',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setBoxFeedback(guidedFeedback, data.error || '批次操作失败。', true);
+        }
+        await loadJobs();
+      } catch (_) {
+        setBoxFeedback(guidedFeedback, '与本机服务的连接中断。', true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function jobAction(jobId, action, btn) {
+      btn.disabled = true;
+      try {
+        const res = await fetch(`/api/pipeline/jobs/${encodeURIComponent(jobId)}/${action}`, {
+          method: 'POST',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setBoxFeedback(guidedFeedback, data.error || '任务操作失败。', true);
+        }
+        await loadJobs();
+      } catch (_) {
+        setBoxFeedback(guidedFeedback, '与本机服务的连接中断。', true);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    refreshJobsBtn.addEventListener('click', loadJobs);
+    if (activeModule === 'preprocess') {
+      checkInitialStatus();
+      loadCapabilities();
+      loadJobs();
+    }
+  </script>
+</body>
+</html>

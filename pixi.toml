@@ -1,0 +1,36 @@
+[workspace]
+name = "ecoloc"
+channels = ["conda-forge"]
+platforms = ["win-64"]
+
+[dependencies]
+python = "3.12.*"
+numpy = ">=2,<3"
+pillow = ">=11,<13"
+pyvista = ">=0.46,<0.51"
+trame = ">=3,<5"
+trame-vtk = ">=2.10,<3"
+nibabel = ">=5.3,<6"
+scipy = ">=1.14,<2"
+scikit-image = ">=0.24,<1"
+opencv = ">=4.10,<5"
+
+[feature.recording.dependencies]
+mne-base = ">=1.8,<2"
+pynwb = ">=3,<5"
+
+[environments]
+recording = ["recording"]
+
+[tasks]
+import-case = "python -m ecoloc.frontend.import_case"
+demo = "python -m ecoloc.frontend.app"
+serve = "python -m ecoloc.frontend.app"
+sample = "python -m ecoloc.frontend.app --braintrace samples --electrode-frame surface-ras"
+sample-check = "python -m ecoloc.backend.verify"
+clean-asset = "python -m ecoloc.backend.assets"
+registration-check = "python -m ecoloc.backend.evaluate_registration"
+simulate-registration = "python -m ecoloc.backend.simulate_registration"
+power-check = "python -m ecoloc.backend.power_check"
+review-check = "python -m ecoloc.backend.review"
+check = "python -m unittest discover -s tests"
