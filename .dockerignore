@@ -1,4 +1,5 @@
 **
+!LICENSE
 !docker/
 !docker/common/
 !docker/common/*.py

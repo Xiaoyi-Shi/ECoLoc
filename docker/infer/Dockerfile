@@ -41,5 +41,17 @@ RUN python -m compileall -q /opt/ecoloc /opt/M2FTrans/M2FTrans_v1 \
     && python m2ftrans.py --self-test \
     && python entrypoint.py capabilities
 
+# ECLARE's pinned source tree is already in /opt/third-party/eclare.
+COPY LICENSE /opt/licenses/ECoLoc-LICENSE
+COPY docker/infer/Dockerfile docker/infer/constraints.txt /opt/sources/ecoloc/
+RUN set -eu; \
+    mkdir -p /opt/sources; \
+    cd /opt/sources; \
+    curl -fsSL --retry 3 -o brainles_hd_bet-0.0.11.tar.gz \
+      https://files.pythonhosted.org/packages/20/b1/0c401bd78d85d69f99f696155b675659c5f96fe824ba374a4bd411cfbfc6/brainles_hd_bet-0.0.11.tar.gz; \
+    echo '2666f3515eca0df9a0d6e008321f77ba22ba5a5e2c3a6f8d904f49487940e53e  brainles_hd_bet-0.0.11.tar.gz' | sha256sum --check; \
+    curl -fsSL --retry 3 -o "vesselFM-${VESSELFM_REV}.tar.gz" \
+      "https://codeload.github.com/bwittmann/vesselFM/tar.gz/${VESSELFM_REV}"
+
 ENTRYPOINT ["/opt/conda/bin/python", "/opt/ecoloc/entrypoint.py"]
 CMD ["capabilities"]

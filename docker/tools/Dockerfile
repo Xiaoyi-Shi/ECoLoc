@@ -62,5 +62,21 @@ RUN /opt/venv/bin/python -m compileall -q /opt/ecoloc \
     && command -v dcm2niix \
     && for filter in Frangi Jerman Meijering OOF Sato Zhang; do "/opt/rvx/bin/${filter}Vesselness" --xml >/dev/null || exit; done
 
+# Ship the RVX build inputs and the exact Ubuntu source package for its FFTW dependency.
+COPY LICENSE /opt/licenses/ECoLoc-LICENSE
+COPY docker/tools/Dockerfile docker/tools/CMakeLists.txt /opt/sources/ecoloc/
+COPY --from=filters /src/rvx /opt/sources/rvx
+COPY --from=filters /src/sem /opt/sources/slicer-execution-model
+RUN set -eu; \
+    source_list=/etc/apt/sources.list.d/ecoloc-sources.list; \
+    sed -n 's/^deb /deb-src /p' /etc/apt/sources.list > "$source_list"; \
+    apt-get -o Acquire::Retries=3 update; \
+    install -d -o _apt /opt/sources/fftw3; \
+    cd /opt/sources/fftw3; \
+    apt-get -o Acquire::Retries=3 source --download-only \
+      "fftw3=$(dpkg-query -W -f='${source:Version}' libfftw3-single3)"; \
+    chown root:root . ./*; \
+    rm -rf "$source_list" /var/lib/apt/lists/*
+
 ENTRYPOINT ["/opt/venv/bin/python", "/opt/ecoloc/entrypoint.py"]
 CMD ["capabilities"]

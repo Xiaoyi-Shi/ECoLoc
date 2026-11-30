@@ -1,0 +1,80 @@
+name: Publish containers
+
+'on':
+  workflow_dispatch:
+    inputs:
+      images:
+        description: Images to publish
+        type: choice
+        options: [all, tools, infer]
+        default: all
+      tag:
+        description: Container tag
+        type: string
+        default: latest
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    name: Publish ecoloc-${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON((github.event_name == 'push' || (inputs.images || 'all') == 'all') && '["tools","infer"]' || format('["{0}"]', inputs.images)) }}
+    env:
+      IMAGE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag || 'latest' }}
+    steps:
+      - name: Validate container tag
+        shell: bash
+        run: |
+          if [[ ! "$IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::Use a valid Docker image tag (up to 128 characters)."
+            exit 1
+          fi
+
+      - name: Free disk space for the CUDA base image
+        if: matrix.image == 'infer'
+        shell: bash
+        run: |
+          df -h /
+          # These preinstalled SDKs are unused on this ephemeral GitHub-hosted runner.
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The Dockerfiles retain corresponding source and notices alongside the binaries.
+      # The revision-specific documentation explains how to retrieve them by image digest.
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/${{ matrix.image }}/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/xiaoyi-shi/ecoloc-${{ matrix.image }}:${{ env.IMAGE_TAG }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/Xiaoyi-Shi/ECoLoc
+            org.opencontainers.image.url=https://github.com/Xiaoyi-Shi/ECoLoc
+            org.opencontainers.image.documentation=https://github.com/Xiaoyi-Shi/ECoLoc/blob/${{ github.sha }}/docker/README.md
+            org.opencontainers.image.title=ecoloc-${{ matrix.image }}
+            org.opencontainers.image.description=${{ matrix.image == 'tools' && 'ECoLoc CPU tools for DICOM, registration, RVX vessel filtering and Apptainer' || 'ECoLoc CUDA inference for M2FTrans, BrainLes, vesselFM and ECLARE' }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.IMAGE_TAG }}
