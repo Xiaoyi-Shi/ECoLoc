@@ -15,7 +15,7 @@ import numpy as np
 import pyvista as pv
 from scipy.spatial.transform import Rotation
 
-from .asset_catalog import NATIVE, OVERLAYS, get_saved_vascular_surface
+from .asset_catalog import NATIVE, OVERLAYS, _positive_outward_margin_mm, get_saved_vascular_surface
 from .case import (
     decode_coordinate_frame, file_hash, has_registered_brain_mask, load_reference_volume, read_contacts,
     saved_hd_bet_mask, tumor_mask,
@@ -42,7 +42,7 @@ from .vascular_3d import VascularContinuousVolume, VascularVolume3D, _continuous
 
 DEFAULT_ENVELOPE = (DEFAULT_ENVELOPE_CLOSING_MM, DEFAULT_ENVELOPE_SMOOTH_MM)
 MAX_VASCULAR_OUTWARD_MM = 5.
-SAVED_VASCULAR_OUTWARD_MM = 2.
+SAVED_VASCULAR_OUTWARD_MM = 5.
 
 ELECTRODE_PRESETS = tuple(
     {"id": key, "label": label, "kind": kind, "rows": rows, "cols": cols,
@@ -286,7 +286,9 @@ def _vascular_search_assets(case):
         return None, None, 0.
     search_roi = method.search_roi or native.overlays.get("vascular_search")
     if method.outward_response is not None:
-        return search_roi, method.outward_response, SAVED_VASCULAR_OUTWARD_MM
+        margin = _positive_outward_margin_mm(getattr(method, "outward_margin_mm", None))
+        outward_max = min(MAX_VASCULAR_OUTWARD_MM, margin) if margin is not None else SAVED_VASCULAR_OUTWARD_MM
+        return search_roi, method.outward_response, outward_max
     if method.unclipped_probability is not None:
         return search_roi, method.unclipped_probability, MAX_VASCULAR_OUTWARD_MM
     return search_roi, None, 0.

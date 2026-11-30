@@ -12,7 +12,7 @@ RVX = {
 }
 METHODS = {**RVX, "vesselfm": "vesselFM"}
 BIN = Path("/opt/rvx/bin")
-OUTWARD_MARGIN_MM = 2.
+OUTWARD_MARGIN_MM = 5.
 
 
 def file_sha256(path: Path) -> str:

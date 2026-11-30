@@ -10,6 +10,7 @@ import numpy as np
 
 from .case import Case, Layer, MeasurementSurface, case_asset_path, load_reference_volume, load_world_mesh
 from .imaging import MaskVolume, affine_ok, same_grid
+from .placement import finite_number
 from .slices import SliceRenderer
 from .vascular_3d import VascularVolume3D
 
@@ -43,6 +44,7 @@ class VascularAssets:
     excluded_regions: Path | None = None
     unclipped_probability: Path | None = None
     outward_response: Path | None = None
+    outward_margin_mm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,14 @@ def _metadata(path):
     return data
 
 
+def _positive_outward_margin_mm(value):
+    try:
+        margin = finite_number(value, "脑外血管响应范围")
+    except (ValueError, OverflowError):
+        return None
+    return margin if margin > 0 else None
+
+
 def _discover_space(root, space, reference, methods):
     modalities = {}
     for modality in MODALITY_LABELS:
@@ -93,17 +103,28 @@ def _discover_space(root, space, reference, methods):
         mask = _existing(root, f"{directory}/mask.nii.gz")
         surface = _existing(root, f"{directory}/surface.vtp")
         if mask is not None or surface is not None:
-            threshold = definition.get("default_threshold") if isinstance(definition, dict) else None
-            probability = None
+            definition = definition if isinstance(definition, dict) else {}
+            probability = outward_response = outward_margin_mm = None
             if space == NATIVE:
-                relative = definition.get("unclipped_probability") if isinstance(definition, dict) else None
+                relative = definition.get("unclipped_probability")
                 probability = _existing(root, relative or f"{directory}/probability-unclipped.nii.gz")
+                outward_response = _existing(root, f"{directory}/vesselness-outward.nii.gz")
+                provenance_path = _existing(root, f"{directory}/provenance.json")
+                try:
+                    provenance = _metadata(provenance_path)
+                except (OSError, ValueError):
+                    provenance = {}
+                outward_margin_mm = (
+                    _positive_outward_margin_mm(provenance.get("outward_margin_mm"))
+                    or _positive_outward_margin_mm(definition.get("outward_margin_mm"))
+                )
             vascular[method] = VascularAssets(
-                mask, surface, _existing(root, f"{directory}/vesselness.nii.gz"), threshold,
+                mask, surface, _existing(root, f"{directory}/vesselness.nii.gz"), definition.get("default_threshold"),
                 _existing(root, f"{directory}/search-roi.nii.gz"),
                 _existing(root, f"{directory}/excluded-regions.nii.gz"),
                 probability,
-                _existing(root, f"{directory}/vesselness-outward.nii.gz") if space == NATIVE else None,
+                outward_response,
+                outward_margin_mm,
             )
     return SpaceAssets(reference, modalities, overlays, vascular)
 

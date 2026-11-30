@@ -24,7 +24,7 @@
 - **多患者通配符批量扫描**：按患者文件夹与通配符一键盘点 DICOM / NIfTI，自动识别 >2 mm 厚扫与缺失模态，支持批次级启动、暂停、恢复与重试。
 - **两阶段质控流水线**：
   - **第一步（患者空间定稿）**：`dcm2niix` 转换 → `ECLARE` 厚扫自监督超分 → 按需 `SuperSynth` 缺失模态补齐 → 跨模态配准至患者工作网格（可选定稿后暂停人工质控）。
-  - **第二步（工作台资产生成）**：`M2FTrans` 肿瘤三分区与脑提取、`7+` 算法脑血管提取（6 种 RVX CPU + GPU `vesselFM`，保留脑外 2 mm 连续响应）、`recon-all-clinical` 双侧皮层 `pial`/`white` 与 5 套 `.annot` 脑区图谱重建、基于 `aseg.mgz` 的默认标准平滑电极贴合面，以及可选 `MNI 1 mm` 独立只读预览。
+  - **第二步（工作台资产生成）**：`M2FTrans` 肿瘤三分区与脑提取、`7+` 算法脑血管提取（6 种 RVX CPU + GPU `vesselFM`，保留脑外 5 mm 连续响应）、`recon-all-clinical` 双侧皮层 `pial`/`white` 与 5 套 `.annot` 脑区图谱重建、基于 `aseg.mgz` 的默认标准平滑电极贴合面，以及可选 `MNI 1 mm` 独立只读预览。
 - **精简双镜像隔离执行**：仅需 `ecoloc-tools`（CPU，内置 Apptainer 1.5.5 统一托管本地 FreeSurfer `.simg`/`.sif`）与 `ecoloc-infer`（CUDA 12.4）两张一次性无网络隔离容器（`--rm --network none`），模型权重外置并按 64 位 SHA-256 离线校验。
 
 ### 2. 三维交互定位与多窗口联动工作台（`/localize` → Trame）
