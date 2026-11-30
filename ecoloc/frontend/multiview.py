@@ -128,13 +128,14 @@ class MultiViewPaneScene:
         else:
             self.plotter.remove_actor(actor, reset_camera=False, render=False)
 
-    def _upsert_volume_layer(self, lid, src_vol, *, visible):
+    def _upsert_volume_layer(self, lid, src_vol, *, visible, opacity_override=None):
         grid = src_vol.get("grid")
         affine = src_vol.get("affine")
         if grid is None or affine is None:
             return
         color = src_vol.get("color", VASCULAR_SURFACE_COLOR)
-        opacity = float(src_vol.get("opacity", VASCULAR_SURFACE_OPACITY))
+        raw_opacity = opacity_override if opacity_override is not None else src_vol.get("opacity", VASCULAR_SURFACE_OPACITY)
+        opacity = min(1.0, max(0.0, float(raw_opacity)))
         mode = src_vol.get("blend_mode", "composite")
         if mode not in VASCULAR_VOLUME_MODES:
             mode = "composite"
@@ -202,7 +203,9 @@ class MultiViewPaneScene:
             "pwf": pwf,
         }
 
-    def _upsert_surface_layer(self, lid, shared_mesh, layer_meta, *, visible, wireframe, show_parc):
+    def _upsert_surface_layer(
+        self, lid, shared_mesh, layer_meta, *, visible, wireframe, show_parc, opacity_override=None,
+    ):
         wb = self.wb
         if shared_mesh is None or shared_mesh.n_cells == 0:
             self._remove_pane_layer(lid)
@@ -216,6 +219,8 @@ class MultiViewPaneScene:
             color, opacity = layer_style(case_layer, synthetic=wb.case.synthetic)
         else:
             color, opacity = VASCULAR_SURFACE_COLOR, VASCULAR_SURFACE_OPACITY
+        if opacity_override is not None:
+            opacity = min(1.0, max(0.0, float(opacity_override)))
 
         is_placement = bool(
             (case_layer is not None and case_layer.placement_surface)
@@ -268,10 +273,25 @@ class MultiViewPaneScene:
             mapper.SetScalarVisibility(bool(show_parc and wb.state.parcellation_available))
             mapper.Modified()
 
+    def set_layer_opacity(self, lid, opacity):
+        alpha = min(1.0, max(0.0, float(opacity)))
+        if lid in self.volume_layers:
+            meta = self.volume_layers[lid]
+            if abs(float(meta.get("opacity", -1.0)) - alpha) > 1e-6:
+                meta["opacity"] = alpha
+                _apply_volume_opacity_tf(meta["pwf"], alpha, blend_mode=meta.get("blend_mode", "composite"))
+            return True
+        actor = self.layer_actors.get(lid)
+        if actor is not None:
+            actor.prop.opacity = alpha
+            return True
+        return False
+
     def _sync_scene_layers(self, pane_cfg):
         wb = self.wb
         visible_layers = set(pane_cfg.get("visible_layers") or ())
         wireframe_layers = set(pane_cfg.get("wireframe_layers") or ())
+        layer_opacities = pane_cfg.get("layer_opacities") or {}
         show_parc = bool(pane_cfg.get("show_parcellation", True))
         meta_by_id = {item["id"]: item for item in (wb.state.layers or ())}
         active_ids = set(wb.scene.layers.keys())
@@ -288,8 +308,11 @@ class MultiViewPaneScene:
 
         for lid in ordered_ids:
             vis = lid in visible_layers
+            op_override = layer_opacities.get(lid)
             if lid in wb.scene.volume_layers:
-                self._upsert_volume_layer(lid, wb.scene.volume_layers[lid], visible=vis)
+                self._upsert_volume_layer(
+                    lid, wb.scene.volume_layers[lid], visible=vis, opacity_override=op_override,
+                )
             else:
                 shared_mesh = wb.scene.layer_meshes.get(lid)
                 self._upsert_surface_layer(
@@ -299,6 +322,7 @@ class MultiViewPaneScene:
                     visible=vis,
                     wireframe=(lid in wireframe_layers),
                     show_parc=show_parc,
+                    opacity_override=op_override,
                 )
 
     def _init_camera(self):
@@ -597,11 +621,13 @@ class MultiViewController:
         linked=True,
         visible_layers=None,
         wireframe_layers=None,
+        layer_opacities=None,
         show_parcellation=None,
         show_electrodes=True,
     ):
         vis = list(visible_layers) if visible_layers is not None else self._default_visible_layers()
         wires = list(wireframe_layers) if wireframe_layers is not None else self._default_wireframe_layers()
+        opacities = dict(layer_opacities) if layer_opacities else {}
         parc_flag = bool(self.state.parcellation_enabled) if show_parcellation is None else bool(show_parcellation)
         return {
             "id": pane_id,
@@ -609,6 +635,7 @@ class MultiViewController:
             "linked": bool(linked),
             "visible_layers": vis,
             "wireframe_layers": wires,
+            "layer_opacities": opacities,
             "show_parcellation": parc_flag,
             "show_electrodes": bool(show_electrodes),
             "show_cursor": True,
@@ -946,11 +973,14 @@ class MultiViewController:
         for pane in self.panes:
             vis = list(pane.get("visible_layers") or ())
             wires = list(pane.get("wireframe_layers") or ())
+            opacities = dict(pane.get("layer_opacities") or {})
             for old_id, new_id in replaced.items():
                 if old_id in vis:
                     vis = [new_id if x == old_id else x for x in vis]
                 if old_id in wires:
                     wires = [new_id if x == old_id else x for x in wires]
+                if old_id in opacities:
+                    opacities[new_id] = opacities.pop(old_id)
             for lid in added:
                 if lid in active_ids and lid not in vis:
                     vis.append(lid)
@@ -959,6 +989,9 @@ class MultiViewController:
             pane["wireframe_layers"] = [
                 lid for lid in dict.fromkeys(wires) if lid in active_ids and lid not in vol_ids
             ]
+            pane["layer_opacities"] = {
+                lid: val for lid, val in opacities.items() if lid in active_ids
+            }
 
         if invalidate_2d:
             self._renderer_cache.clear()
@@ -1086,6 +1119,24 @@ class MultiViewController:
         pane["wireframe_layers"] = wires
         if pane["mode"] == "3d":
             self._render_3d_pane(pane, update_view=True)
+        self._sync_pane_state()
+
+    def set_pane_layer_opacity(self, pane_id, layer_id, opacity):
+        pane = self._pane(pane_id)
+        if pane is None or not layer_id:
+            return
+        try:
+            value = round(min(1.0, max(0.0, float(opacity))), 2)
+        except (TypeError, ValueError):
+            return
+        pane.setdefault("layer_opacities", {})[str(layer_id)] = value
+        if pane["mode"] == "3d":
+            scene = self.scenes[pane["id"]]
+            if scene.populated and scene.set_layer_opacity(str(layer_id), value):
+                if scene.view is not None:
+                    scene.view.update()
+            else:
+                self._render_3d_pane(pane, update_view=True)
         self._sync_pane_state()
 
     def set_pane_option(self, pane_id, key, value):
@@ -1575,6 +1626,7 @@ def build_multiview_ui(wb):
     wb.server.controller.trigger("ecoloc_mv_click_3d")(mv.click_3d)
     wb.server.controller.trigger("ecoloc_mv_toggle_layer")(mv.toggle_pane_layer)
     wb.server.controller.trigger("ecoloc_mv_toggle_wireframe")(mv.toggle_pane_layer_wireframe)
+    wb.server.controller.trigger("ecoloc_mv_layer_opacity")(mv.set_pane_layer_opacity)
     wb.server.controller.trigger("ecoloc_mv_toggle_link")(mv.toggle_pane_link)
     wb.server.controller.trigger("ecoloc_mv_toggle_overlay")(mv.toggle_pane_overlay)
     wb.server.controller.trigger("ecoloc_mv_set_option")(mv.set_pane_option)
@@ -1897,6 +1949,31 @@ def build_multiview_ui(wb):
             "      }"
             "    });"
             "  };"
+            "  const mvOpacityInFlight = {};"
+            "  const mvOpacityPending = {};"
+            "  const mvFlushOpacity = (key) => {"
+            "    if (mvOpacityInFlight[key] || !mvOpacityPending[key]) return;"
+            "    const job = mvOpacityPending[key];"
+            "    delete mvOpacityPending[key];"
+            "    mvOpacityInFlight[key] = true;"
+            "    const finish = () => { mvOpacityInFlight[key] = false; if (mvOpacityPending[key]) mvFlushOpacity(key); };"
+            "    try {"
+            "      const ret = job.trigger('ecoloc_mv_layer_opacity', [job.paneId, job.layerId, job.val]);"
+            "      if (ret && typeof ret.then === 'function') ret.then(finish, finish);"
+            "      else setTimeout(finish, 24);"
+            "    } catch (_) { finish(); }"
+            "  };"
+            "  window.__ecolocMvSetOpacity = (e, paneId, layerId, triggerFn) => {"
+            "    if (!e || !e.target) return;"
+            "    const val = Math.min(1, Math.max(0, Number(e.target.value)));"
+            "    if (!Number.isFinite(val)) return;"
+            "    const box = e.target.parentElement;"
+            "    const badge = box && box.querySelector ? box.querySelector('.mv-opacity-val') : null;"
+            "    if (badge) badge.textContent = Math.round(val * 100) + '%';"
+            "    const key = paneId + ':' + layerId;"
+            "    mvOpacityPending[key] = { paneId, layerId, val, trigger: triggerFn };"
+            "    mvFlushOpacity(key);"
+            "  };"
             "  window.__ecolocMv2DWheel = (e, paneId, triggerFn) => {"
             "    if (!e) return;"
             "    e.preventDefault();"
@@ -2118,12 +2195,20 @@ def build_multiview_ui(wb):
                                     html.Summary("图层设置", classes="mv-layer-trigger")
                                     with html.Div(classes="mv-layer-popover"):
                                         with html.Div(v_if=(f"mv_pane_mode_{pid} === '3d'",), classes="mv-layer-section"):
-                                            html.Span("三维图层显示与线框", classes="mv-popover-title")
+                                            html.Span("三维图层显示、透明度与线框", classes="mv-popover-title")
+                                            layer_op_expr = (
+                                                f"(({pane_expr}.layer_opacities && {pane_expr}.layer_opacities[layer.id] != null) "
+                                                f"? {pane_expr}.layer_opacities[layer.id] "
+                                                f": (layer.opacity != null ? layer.opacity : 1))"
+                                            )
                                             with html.Div(classes="mv-layer-list"):
                                                 with html.Div(
                                                     v_for="layer in layers",
                                                     key=("layer.id",),
                                                     classes="mv-layer-item",
+                                                    v_bind_class=(
+                                                        f"({pane_expr}.visible_layers || []).includes(layer.id) ? '' : 'is-hidden-layer'",
+                                                    ),
                                                 ):
                                                     with html.Label(classes="mv-check-row mv-layer-check"):
                                                         html.Input(
@@ -2134,20 +2219,45 @@ def build_multiview_ui(wb):
                                                             ],
                                                         )
                                                         html.Span("{{ layer.label }}")
-                                                    html.Button(
-                                                        "线框",
-                                                        type="button",
-                                                        v_if=("!layer.is_volume",),
-                                                        classes="mv-wire-btn",
-                                                        v_bind_class=(
-                                                            f"({pane_expr}.wireframe_layers || []).includes(layer.id) ? 'active' : ''",
-                                                        ),
-                                                        raw_attrs=[
-                                                            f':aria-pressed="({pane_expr}.wireframe_layers || []).includes(layer.id)"',
-                                                            f'@click.stop="trigger(\'ecoloc_mv_toggle_wireframe\', [{pid}, layer.id])"',
-                                                        ],
-                                                        title="独立切换该图层在本窗口的线框显示",
-                                                    )
+                                                    with html.Div(classes="mv-layer-controls"):
+                                                        html.Input(
+                                                            type="range",
+                                                            min=0,
+                                                            max=1,
+                                                            step=0.05,
+                                                            classes="mv-opacity-slider",
+                                                            title="独立调整该图层在本窗口的不透明度",
+                                                            raw_attrs=[
+                                                                f':value="{layer_op_expr}"',
+                                                                ':aria-label="layer.label + \' 不透明度\'"',
+                                                                f'@input="window.__ecolocMvSetOpacity($event, {pid}, layer.id, trigger)"',
+                                                                f'@change="window.__ecolocMvSetOpacity($event, {pid}, layer.id, trigger)"',
+                                                            ],
+                                                        )
+                                                        html.Span(
+                                                            f"{{{{ Math.round(({layer_op_expr}) * 100) }}}}%",
+                                                            classes="mv-opacity-val mono",
+                                                        )
+                                                        html.Button(
+                                                            "线框",
+                                                            type="button",
+                                                            v_if=("!layer.is_volume",),
+                                                            classes="mv-wire-btn",
+                                                            v_bind_class=(
+                                                                f"({pane_expr}.wireframe_layers || []).includes(layer.id) ? 'active' : ''",
+                                                            ),
+                                                            raw_attrs=[
+                                                                f':aria-pressed="({pane_expr}.wireframe_layers || []).includes(layer.id)"',
+                                                                f'@click.stop="trigger(\'ecoloc_mv_toggle_wireframe\', [{pid}, layer.id])"',
+                                                            ],
+                                                            title="独立切换该图层在本窗口的线框显示",
+                                                        )
+                                                        html.Span(
+                                                            "连续",
+                                                            v_else=True,
+                                                            classes="mv-vol-pill",
+                                                            title="当前为三维连续体渲染模式",
+                                                        )
                                             with html.Div(classes="mv-layer-divider"):
                                                 html.Span("叠加与辅助", classes="mv-popover-title")
                                                 with html.Label(classes="mv-check-row", v_if=("parcellation_available",)):
@@ -2191,6 +2301,26 @@ def build_multiview_ui(wb):
                                                                     ],
                                                                 )
                                                                 html.Span(axis_lbl)
+                                                    t1_op_expr = f"({pane_expr}.t1_slice_opacity != null ? {pane_expr}.t1_slice_opacity : 0.85)"
+                                                    with html.Label(classes="mv-t1-opacity-row"):
+                                                        html.Span("切面透明度")
+                                                        html.Input(
+                                                            type="range",
+                                                            min=0.15,
+                                                            max=1.0,
+                                                            step=0.05,
+                                                            classes="mv-opacity-slider",
+                                                            raw_attrs=[
+                                                                f':value="{t1_op_expr}"',
+                                                                'aria-label="三维 T1 切面不透明度"',
+                                                                f'@input="trigger(\'ecoloc_mv_set_option\', [{pid}, \'t1_slice_opacity\', Number($event.target.value)])"',
+                                                                f'@change="trigger(\'ecoloc_mv_set_option\', [{pid}, \'t1_slice_opacity\', Number($event.target.value)])"',
+                                                            ],
+                                                        )
+                                                        html.Span(
+                                                            f"{{{{ Math.round(({t1_op_expr}) * 100) }}}}%",
+                                                            classes="mv-opacity-val mono",
+                                                        )
                                             with html.Div(classes="mv-layer-divider"):
                                                 html.Span("视角快捷预设", classes="mv-popover-title")
                                                 with html.Div(classes="mv-cam-row"):
