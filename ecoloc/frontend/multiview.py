@@ -1,5 +1,6 @@
 """Multi-viewport synchronized 2D/3D preview (`/?ui=multiview`) and Power Analysis tab (`/?ui=power`)."""
 
+import asyncio
 from base64 import b64encode
 from copy import deepcopy
 from pathlib import Path
@@ -19,7 +20,9 @@ from ecoloc.backend.asset_catalog import (
     transform_view_points,
 )
 from ecoloc.backend.placement import CONTACT_DIAMETER_MM
-from ecoloc.backend.workbench_service import build_array_visuals, build_slice_renderer
+from ecoloc.backend.workbench_service import (
+    build_array_visuals, build_slice_renderer, create_tumor_mask_editor,
+)
 
 from .scene import (
     CAMERA_PRESETS,
@@ -542,6 +545,10 @@ class MultiViewController:
         self._pane_2d_last = {}
         self._last_preview_sync = 0.0
         self._last_3d_cursor_sync = 0.0
+        self._tumor_editor = None
+        self._tumor_edit_rev = 0
+        self._tumor_mesh_task = None
+        self._tumor_mesh_gen = 0
         self.linked_xyz = self._initial_cursor_xyz()
         self.panes = self._initial_panes()
         self._init_state()
@@ -685,6 +692,21 @@ class MultiViewController:
             "mv_linked_cursor_text": self._fmt_xyz(self.linked_xyz),
             "mv_status": "点击「联动」可同步各窗口 3D 视角及 2D↔3D 十字光标定位。",
             "mv_has_2d": self.wb.case.reference_image is not None,
+            "mv_brush_panel_open": False,
+            "mv_brush_tool": "navigate",
+            "mv_brush_radius": 4.0,
+            "mv_brush_3d": False,
+            "mv_brush_clip_brain": True,
+            "mv_tumor_available": self.wb.case.reference_image is not None,
+            "mv_tumor_can_save": bool(self.wb.case.manifest_path and self.wb.case.manifest_path.is_file()),
+            "mv_tumor_has_brain": self.wb.case.brain is not None,
+            "mv_tumor_has_backup": False,
+            "mv_tumor_dirty": False,
+            "mv_tumor_can_undo": False,
+            "mv_tumor_can_redo": False,
+            "mv_tumor_voxels": 0,
+            "mv_tumor_volume_ml": 0.0,
+            "mv_tumor_busy": False,
         }
         by_id = {p["id"]: p for p in self.panes}
         for i in range(MAX_PANES):
@@ -696,6 +718,8 @@ class MultiViewController:
             updates[f"mv_pane_u_{i}"] = float(p["u"]) if p is not None else 0.5
             updates[f"mv_pane_v_{i}"] = float(p["v"]) if p is not None else 0.5
             updates[f"mv_pane_cursor_{i}"] = p["cursor_text"] if p is not None else self._fmt_xyz(self.linked_xyz)
+            updates[f"mv_pane_ext_w_{i}"] = 200.0
+            updates[f"mv_pane_ext_h_{i}"] = 200.0
         self.state.update(updates)
 
     def _sync_cursor_state(self):
@@ -750,13 +774,20 @@ class MultiViewController:
             except ValueError:
                 window = None
         method = getattr(wb.case, "active_vascular_method", None)
-        key = (id(wb.case), space, modality, overlays, window, method)
+        use_live_tumor = (
+            self._tumor_editor is not None
+            and space == NATIVE_SPACE
+            and ("tumor" in overlays or wb.case.assets is None)
+        )
+        static_overlays = tuple(o for o in overlays if o != "tumor") if use_live_tumor else overlays
+        rev = self._tumor_edit_rev if (use_live_tumor and wb.case.assets is None) else 0
+        key = (id(wb.case), space, modality, static_overlays, window, method, use_live_tumor, rev)
         cached = self._renderer_cache.get(key)
         if cached is not None:
             return cached
         if wb.case.assets is not None:
             renderer = build_asset_slice_renderer(
-                wb.case, modality=modality, overlay_ids=overlays, window=window, space=space,
+                wb.case, modality=modality, overlay_ids=static_overlays, window=window, space=space,
             )
         else:
             renderer = build_slice_renderer(wb.case)
@@ -768,7 +799,8 @@ class MultiViewController:
     def _render_2d_panes(self, panes, *, force=False):
         """Batch linked 2D panes sharing the same SliceRenderer so each changed plane is rendered at most once."""
         groups = {}
-        dynamic_by_space = {}
+        dynamic_by_key = {}
+        brush_active = str(self.state.mv_brush_tool or "navigate") in ("paint", "erase")
         for pane in panes:
             renderer = self._renderer_for_pane(pane)
             if renderer is None:
@@ -782,19 +814,37 @@ class MultiViewController:
                 mapped = transform_view_points(self.wb.case, [xyz], space)
                 if mapped and mapped[0] is not None:
                     query_xyz = mapped[0]
-            if space not in dynamic_by_space:
-                dyn = self.wb._dynamic_slice_masks(space) if space == NATIVE_SPACE else ()
-                mask_sig = tuple((lbl, id(mask), color) for lbl, mask, color in dyn)
-                dynamic_by_space[space] = (dyn, mask_sig)
-            dyn, mask_sig = dynamic_by_space[space]
+            overlays = tuple(pane.get("overlays") or ())
+            show_live_tumor = (
+                self._tumor_editor is not None
+                and space == NATIVE_SPACE
+                and self.wb.case.assets is not None
+                and "tumor" in overlays
+            )
+            dyn_key = (space, show_live_tumor, self._tumor_edit_rev if show_live_tumor else 0)
+            if dyn_key not in dynamic_by_key:
+                dyn = list(self.wb._dynamic_slice_masks(space)) if space == NATIVE_SPACE else []
+                if show_live_tumor:
+                    dyn.append(("病灶掩膜", self._tumor_editor.mask, (235, 175, 110)))
+                dyn_tuple = tuple(dyn)
+                mask_sig = tuple((lbl, id(mask), color) for lbl, mask, color in dyn_tuple)
+                dynamic_by_key[dyn_key] = (dyn_tuple, mask_sig)
+            dyn, mask_sig = dynamic_by_key[dyn_key]
+            filled = ("病灶掩膜",) if (brush_active and space == NATIVE_SPACE) else ()
             prev = None if force else self._pane_2d_last.get(pane["id"])
-            prev_xyz = prev[2] if (prev is not None and prev[0] == id(renderer) and prev[1] == mask_sig) else None
-            # Group panes with identical renderer, query point, dynamic masks, and previous point
-            gkey = (id(renderer), space, tuple(float(c) for c in query_xyz), mask_sig, prev_xyz)
-            groups.setdefault(gkey, (renderer, query_xyz, dyn, mask_sig, prev_xyz, []))[5].append((pane, xyz))
+            prev_xyz = (
+                prev[3]
+                if (prev is not None and prev[0] == id(renderer) and prev[1] == mask_sig and prev[2] == filled)
+                else None
+            )
+            # Group panes with identical renderer, query point, dynamic masks, filled style, and previous point
+            gkey = (id(renderer), space, tuple(float(c) for c in query_xyz), mask_sig, filled, prev_xyz)
+            groups.setdefault(gkey, (renderer, query_xyz, dyn, mask_sig, filled, prev_xyz, []))[6].append((pane, xyz))
 
-        for renderer, query_xyz, dyn, mask_sig, prev_xyz, items in groups.values():
-            slices = renderer.render_view(query_xyz, dynamic_masks=dyn, previous_point=prev_xyz)
+        for renderer, query_xyz, dyn, mask_sig, filled, prev_xyz, items in groups.values():
+            slices = renderer.render_view(
+                query_xyz, dynamic_masks=dyn, previous_point=prev_xyz, filled_labels=filled,
+            )
             by_label = {label: (png, u, v) for label, png, u, v in slices}
             q_tuple = tuple(float(c) for c in query_xyz)
             for pane, xyz in items:
@@ -808,7 +858,13 @@ class MultiViewController:
                 pane["u"] = float(u)
                 pane["v"] = float(v)
                 pane["cursor_text"] = self._fmt_xyz(xyz)
-                self._pane_2d_last[pane["id"]] = (id(renderer), mask_sig, q_tuple)
+                try:
+                    ext_w, ext_h = renderer.plane_extent_mm(target_label)
+                    self.state[f"mv_pane_ext_w_{pane['id']}"] = float(ext_w)
+                    self.state[f"mv_pane_ext_h_{pane['id']}"] = float(ext_h)
+                except ValueError:
+                    pass
+                self._pane_2d_last[pane["id"]] = (id(renderer), mask_sig, filled, q_tuple)
 
     def _render_2d_pane(self, pane, *, force=True):
         self._render_2d_panes([pane], force=force)
@@ -1228,6 +1284,288 @@ class MultiViewController:
         self._sync_pane_state()
         self.state.mv_status = "已同步主工作台最新电极与图层状态。"
 
+    # ── Interactive 2D/3D Tumor Mask Brush Editor ────────────────────────────
+
+    def _ensure_tumor_editor(self):
+        if self._tumor_editor is None:
+            self._tumor_editor = create_tumor_mask_editor(self.wb.case)
+        return self._tumor_editor
+
+    def _sync_tumor_status(self, info=None):
+        if info is None and self._tumor_editor is not None:
+            info = self._tumor_editor.status()
+        if not info:
+            return
+        self.state.update({
+            "mv_tumor_available": bool(info.get("available", True)),
+            "mv_tumor_can_save": bool(info.get("can_save", False)),
+            "mv_tumor_has_brain": bool(info.get("has_brain_mask", False)),
+            "mv_tumor_has_backup": bool(info.get("has_auto_backup", False)),
+            "mv_tumor_dirty": bool(info.get("dirty", False)),
+            "mv_tumor_can_undo": bool(info.get("can_undo", False)),
+            "mv_tumor_can_redo": bool(info.get("can_redo", False)),
+            "mv_tumor_voxels": int(info.get("voxels", 0)),
+            "mv_tumor_volume_ml": round(float(info.get("volume_ml", 0.0)), 2),
+        })
+
+    def _refresh_all_2d_after_tumor_edit(self):
+        self._tumor_edit_rev += 1
+        self._pane_2d_last.clear()
+        panes_2d = [p for p in self.panes if p["mode"] != "3d"]
+        if panes_2d:
+            self._render_2d_panes(panes_2d, force=True)
+        self._sync_cursor_state()
+
+    def _schedule_tumor_mesh_sync(self, *, delay_s=0.25):
+        editor = self._tumor_editor
+        if editor is None:
+            return
+        self._tumor_mesh_gen += 1
+        gen = self._tumor_mesh_gen
+        if self._tumor_mesh_task is not None and not self._tumor_mesh_task.done():
+            self._tumor_mesh_task.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Synchronous test context: update immediately
+            updated = editor.updated_case(self.wb.case)
+            mesh = editor.build_tumor_mesh()
+            self.wb.apply_edited_tumor(updated, mesh, invalidate_mni=False)
+            return
+
+        async def _worker():
+            try:
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                if gen != self._tumor_mesh_gen:
+                    return
+                mesh = await asyncio.to_thread(editor.build_tumor_mesh)
+                if gen != self._tumor_mesh_gen:
+                    return
+                updated = editor.updated_case(self.wb.case)
+                self.wb.apply_edited_tumor(updated, mesh, invalidate_mni=False)
+                self.state.flush()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                self.state.mv_status = f"刷新三维病灶模型失败：{exc}"
+                self.state.flush()
+
+        self._tumor_mesh_task = loop.create_task(_worker())
+
+    def toggle_brush_panel(self):
+        if not self.state.mv_has_2d:
+            self.state.mv_status = "当前病例缺少三维参考 MRI，无法使用 2D 病灶画笔。"
+            return
+        opening = not bool(self.state.mv_brush_panel_open)
+        if opening:
+            try:
+                editor = self._ensure_tumor_editor()
+                self._sync_tumor_status(editor.status())
+            except (ValueError, OSError) as exc:
+                self.state.mv_status = f"初始化病灶编辑器失败：{exc}"
+                return
+            # Make sure tumor overlay is visible on native 2D panes when editing starts
+            for pane in self.panes:
+                if pane["mode"] != "3d" and (pane.get("space") or NATIVE_SPACE) == NATIVE_SPACE:
+                    overlays = list(pane.get("overlays") or ())
+                    if "tumor" not in overlays:
+                        overlays.append("tumor")
+                        pane["overlays"] = overlays
+            self.state.mv_brush_panel_open = True
+            self.state.mv_brush_tool = "paint"
+            self.state.mv_status = "已开启病灶画笔：左键在 2D 切面涂抹/擦除，滚轮翻层，[ / ] 调半径。"
+        else:
+            self.state.mv_brush_panel_open = False
+            self.state.mv_brush_tool = "navigate"
+            self.state.mv_status = "已收起病灶修整工具并切回浏览定位模式。"
+        self._pane_2d_last.clear()
+        panes_2d = [p for p in self.panes if p["mode"] != "3d"]
+        if panes_2d:
+            self._render_2d_panes(panes_2d, force=True)
+        self._sync_pane_state()
+
+    def set_brush_tool(self, tool):
+        val = str(tool or "navigate").strip().lower()
+        if val not in ("navigate", "paint", "erase"):
+            return
+        if val in ("paint", "erase"):
+            try:
+                editor = self._ensure_tumor_editor()
+                self._sync_tumor_status(editor.status())
+            except (ValueError, OSError) as exc:
+                self.state.mv_status = f"初始化病灶编辑器失败：{exc}"
+                return
+        prev = str(self.state.mv_brush_tool or "navigate")
+        self.state.mv_brush_tool = val
+        if (prev == "navigate") != (val == "navigate"):
+            self._pane_2d_last.clear()
+            panes_2d = [p for p in self.panes if p["mode"] != "3d"]
+            if panes_2d:
+                self._render_2d_panes(panes_2d, force=True)
+        labels = {"navigate": "浏览定位模式", "paint": "病灶画笔（补全）", "erase": "病灶橡皮擦（擦除）"}
+        self.state.mv_status = f"已切换至：{labels[val]}。"
+
+    def set_brush_radius(self, radius):
+        try:
+            val = round(min(20.0, max(0.5, float(radius))) * 2.0) / 2.0
+        except (TypeError, ValueError):
+            return
+        self.state.mv_brush_radius = val
+
+    def step_brush_radius(self, delta):
+        try:
+            step = float(delta)
+        except (TypeError, ValueError):
+            return
+        self.set_brush_radius(float(self.state.mv_brush_radius or 4.0) + step)
+
+    def set_brush_3d(self, enabled):
+        flag = bool(enabled)
+        self.state.mv_brush_3d = flag
+        self.state.mv_status = "已切换为 3D 球形笔刷（同时作用于相邻切层）。" if flag else "已切换为 2D 平面笔刷（仅作用于当前切层）。"
+
+    def set_brush_clip_brain(self, enabled):
+        flag = bool(enabled)
+        self.state.mv_brush_clip_brain = flag
+        self.state.mv_status = "已开启脑掩膜内裁剪（防止涂出颅外）。" if flag else "已关闭脑掩膜内裁剪。"
+
+    def tumor_stroke(self, pane_id, points_uv):
+        pane = self._pane(pane_id)
+        if pane is None or pane["mode"] == "3d":
+            return
+        tool = str(self.state.mv_brush_tool or "navigate")
+        if tool not in ("paint", "erase"):
+            return
+        space = pane.get("space") or NATIVE_SPACE
+        if space != NATIVE_SPACE:
+            self.state.mv_status = "MNI 1 mm 为只读预览空间，请切回原始定位空间后再使用画笔。"
+            return
+        if not isinstance(points_uv, (list, tuple)) or not points_uv:
+            return
+        try:
+            editor = self._ensure_tumor_editor()
+            plane_label = PLANE_MODE_TO_LABEL.get(pane["mode"], "轴向")
+            anchor = self._pane_cursor(pane)
+            info = editor.apply_stroke(
+                plane_label,
+                anchor,
+                points_uv,
+                radius_mm=float(self.state.mv_brush_radius or 4.0),
+                mode=tool,
+                brush_3d=bool(self.state.mv_brush_3d),
+                clip_brain=bool(self.state.mv_brush_clip_brain),
+            )
+        except (ValueError, OSError) as exc:
+            self.state.mv_status = f"画笔修整失败：{exc}"
+            return
+        self._sync_tumor_status(info)
+        self._refresh_all_2d_after_tumor_edit()
+        self._schedule_tumor_mesh_sync(delay_s=0.25)
+        action = "涂抹" if tool == "paint" else "擦除"
+        self.state.mv_status = f"已完成{action}（当前病灶 {info['volume_ml']:.2f} mL · {info['voxels']:,} 体素）。"
+
+    def tumor_fill_holes(self):
+        try:
+            editor = self._ensure_tumor_editor()
+            before = editor.status()["voxels"]
+            info = editor.fill_holes(fill_3d=True)
+        except (ValueError, OSError) as exc:
+            self.state.mv_status = f"孔洞填充失败：{exc}"
+            return
+        added = info["voxels"] - before
+        self._sync_tumor_status(info)
+        self._refresh_all_2d_after_tumor_edit()
+        self._schedule_tumor_mesh_sync(delay_s=0.1)
+        self.state.mv_status = (
+            f"孔洞填充完成：新增 {added:,} 体素（当前 {info['volume_ml']:.2f} mL）。"
+            if added > 0 else "未发现可填充的内部封闭孔洞。"
+        )
+
+    def tumor_keep_largest(self):
+        try:
+            editor = self._ensure_tumor_editor()
+            before = editor.status()["voxels"]
+            info = editor.keep_largest_component()
+        except (ValueError, OSError) as exc:
+            self.state.mv_status = f"保留最大连通域失败：{exc}"
+            return
+        removed = before - info["voxels"]
+        self._sync_tumor_status(info)
+        self._refresh_all_2d_after_tumor_edit()
+        self._schedule_tumor_mesh_sync(delay_s=0.1)
+        self.state.mv_status = (
+            f"已保留最大连通域：移除 {removed:,} 孤立体素（当前 {info['volume_ml']:.2f} mL）。"
+            if removed > 0 else "当前病灶已是单一连通区域，无需清理。"
+        )
+
+    def tumor_undo(self):
+        if self._tumor_editor is None:
+            return
+        info = self._tumor_editor.undo()
+        self._sync_tumor_status(info)
+        self._refresh_all_2d_after_tumor_edit()
+        self._schedule_tumor_mesh_sync(delay_s=0.15)
+        self.state.mv_status = f"已撤销一步病灶修改（当前 {info['volume_ml']:.2f} mL）。"
+
+    def tumor_redo(self):
+        if self._tumor_editor is None:
+            return
+        info = self._tumor_editor.redo()
+        self._sync_tumor_status(info)
+        self._refresh_all_2d_after_tumor_edit()
+        self._schedule_tumor_mesh_sync(delay_s=0.15)
+        self.state.mv_status = f"已重做一步病灶修改（当前 {info['volume_ml']:.2f} mL）。"
+
+    def tumor_restore_auto(self):
+        try:
+            editor = self._ensure_tumor_editor()
+            info = editor.restore_auto()
+        except (ValueError, OSError) as exc:
+            self.state.mv_status = f"恢复自动分割原版失败：{exc}"
+            return
+        self._sync_tumor_status(info)
+        self._refresh_all_2d_after_tumor_edit()
+        self._schedule_tumor_mesh_sync(delay_s=0.1)
+        self.state.mv_status = (
+            f"已载入自动分割原版（{info['volume_ml']:.2f} mL），如需写回磁盘请点击「保存掩膜」。"
+            if info.get("dirty") else f"当前已与磁盘中的自动分割原版一致（{info['volume_ml']:.2f} mL）。"
+        )
+
+    async def tumor_save(self):
+        if self.state.mv_tumor_busy:
+            return
+        try:
+            editor = self._ensure_tumor_editor()
+        except (ValueError, OSError) as exc:
+            self.state.mv_status = f"保存失败：{exc}"
+            return
+        if not editor.can_save:
+            self.state.mv_status = "当前病例非病例包清单来源，无法直接写回磁盘（内存中的 3D/2D 预览已更新）。"
+            return
+        if self._tumor_mesh_task is not None and not self._tumor_mesh_task.done():
+            self._tumor_mesh_task.cancel()
+        self.state.mv_tumor_busy = True
+        self.state.mv_status = "正在原子保存病灶掩膜、备份原版并同步 3D/MNI 资产…"
+        self.state.flush()
+        try:
+            updated_case, info = await asyncio.to_thread(editor.save, self.wb.case)
+            mesh = await asyncio.to_thread(editor.build_tumor_mesh)
+        except (ValueError, OSError) as exc:
+            self.state.mv_tumor_busy = False
+            self.state.mv_status = f"保存病灶掩膜失败：{exc}"
+            self.state.flush()
+            return
+        self.state.mv_tumor_busy = False
+        self._sync_tumor_status(info)
+        self.wb.apply_edited_tumor(updated_case, mesh, invalidate_mni=True)
+        self._refresh_all_2d_after_tumor_edit()
+        self._sync_pane_state()
+        self.state.mv_status = (
+            f"已保存病灶掩膜（{info['volume_ml']:.2f} mL · {info['voxels']:,} 体素；原始自动分割已保留为 *.auto.nii.gz）。"
+        )
+        self.state.flush()
+
 
 def build_multiview_ui(wb):
     mv = wb.multiview
@@ -1241,6 +1579,11 @@ def build_multiview_ui(wb):
     wb.server.controller.trigger("ecoloc_mv_toggle_overlay")(mv.toggle_pane_overlay)
     wb.server.controller.trigger("ecoloc_mv_set_option")(mv.set_pane_option)
     wb.server.controller.trigger("ecoloc_mv_camera_preset")(mv.apply_pane_camera_preset)
+    wb.server.controller.trigger("ecoloc_mv_tumor_stroke")(mv.tumor_stroke)
+    wb.server.controller.trigger("ecoloc_mv_brush_tool")(mv.set_brush_tool)
+    wb.server.controller.trigger("ecoloc_mv_brush_step")(mv.step_brush_radius)
+    wb.server.controller.trigger("ecoloc_mv_tumor_undo")(mv.tumor_undo)
+    wb.server.controller.trigger("ecoloc_mv_tumor_redo")(mv.tumor_redo)
 
     with DivLayout(wb.server, template_name="multiview"):
         client.Style(Path(__file__).with_name("workbench.css").read_text(encoding="utf-8"))
@@ -1343,6 +1686,15 @@ def build_multiview_ui(wb):
             "    overlay.style.top = box.oy + 'px';"
             "    overlay.style.width = box.dw + 'px';"
             "    overlay.style.height = box.dh + 'px';"
+            "    const canvas = overlay.querySelector ? overlay.querySelector('.mv-2d-paint-canvas') : null;"
+            "    if (canvas) {"
+            "      const cw = Math.max(1, Math.round(box.dw));"
+            "      const ch = Math.max(1, Math.round(box.dh));"
+            "      if (canvas.width !== cw || canvas.height !== ch) {"
+            "        canvas.width = cw;"
+            "        canvas.height = ch;"
+            "      }"
+            "    }"
             "  };"
             "  const mvRelayoutAll2D = () => {"
             "    document.querySelectorAll('.mv-2d-img').forEach((img) => window.__ecolocMvLayout2D(img));"
@@ -1405,10 +1757,71 @@ def build_multiview_ui(wb):
             "      else setTimeout(finish, 24);"
             "    } catch (_) { finish(); }"
             "  };"
-            "  window.__ecolocMv2DPointerDown = (e, paneId, triggerFn) => {"
+            "  let mvBrushStroke = null;"
+            "  const mvDrawBrushDot = (ctx, x, y, rx, ry, mode) => {"
+            "    ctx.fillStyle = mode === 'erase' ? 'rgba(240, 138, 132, 0.45)' : 'rgba(242, 180, 109, 0.45)';"
+            "    ctx.beginPath();"
+            "    ctx.ellipse(x, y, Math.max(1.5, rx), Math.max(1.5, ry), 0, 0, Math.PI * 2);"
+            "    ctx.fill();"
+            "  };"
+            "  const mvDrawBrushSeg = (ctx, x0, y0, x1, y1, rx, ry, mode) => {"
+            "    const dist = Math.hypot(x1 - x0, y1 - y0);"
+            "    const step = Math.max(1.5, Math.min(rx, ry) * 0.45);"
+            "    const n = Math.max(1, Math.ceil(dist / step));"
+            "    for (let i = 1; i <= n; i++) {"
+            "      const t = i / n;"
+            "      mvDrawBrushDot(ctx, x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, rx, ry, mode);"
+            "    }"
+            "  };"
+            "  const mvUpdateBrushCursor = (el, clientX, clientY, tool, radiusMm, extW, extH, space) => {"
+            "    const cursor = el && el.querySelector ? el.querySelector('.mv-2d-brush-cursor') : null;"
+            "    if (!cursor) return null;"
+            "    const active = (tool === 'paint' || tool === 'erase') && (!space || space === 'native_space');"
+            "    if (!active) { cursor.style.display = 'none'; return null; }"
+            "    const img = el.querySelector('.mv-2d-img');"
+            "    const box = window.__ecolocMv2DContainBox(img);"
+            "    if (!box || !(box.dw > 1 && box.dh > 1)) { cursor.style.display = 'none'; return null; }"
+            "    const u = Math.min(1, Math.max(0, (clientX - (box.rect.left + box.ox)) / box.dw));"
+            "    const v = Math.min(1, Math.max(0, (clientY - (box.rect.top + box.oy)) / box.dh));"
+            "    const ew = Number(extW) > 1 ? Number(extW) : 200;"
+            "    const eh = Number(extH) > 1 ? Number(extH) : 200;"
+            "    const rad = Math.max(0.5, Number(radiusMm) || 4);"
+            "    const rx = (rad / ew) * box.dw;"
+            "    const ry = (rad / eh) * box.dh;"
+            "    cursor.style.display = 'block';"
+            "    cursor.style.left = (u * 100) + '%';"
+            "    cursor.style.top = (v * 100) + '%';"
+            "    cursor.style.width = Math.max(6, rx * 2) + 'px';"
+            "    cursor.style.height = Math.max(6, ry * 2) + 'px';"
+            "    cursor.classList.toggle('is-erase', tool === 'erase');"
+            "    return { u, v, box, rx, ry };"
+            "  };"
+            "  window.__ecolocMv2DPointerLeave = (el) => {"
+            "    const cursor = el && el.querySelector ? el.querySelector('.mv-2d-brush-cursor') : null;"
+            "    if (cursor) cursor.style.display = 'none';"
+            "  };"
+            "  window.__ecolocMv2DPointerDown = (e, paneId, triggerFn, tool, radiusMm, extW, extH, space) => {"
             "    if (!e || e.button !== 0) return;"
             "    const img = e.currentTarget && e.currentTarget.querySelector ? e.currentTarget.querySelector('.mv-2d-img') : null;"
             "    if (img) window.__ecolocMvLayout2D(img);"
+            "    const isBrush = (tool === 'paint' || tool === 'erase') && (!space || space === 'native_space');"
+            "    if (isBrush) {"
+            "      const info = mvUpdateBrushCursor(e.currentTarget, e.clientX, e.clientY, tool, radiusMm, extW, extH, space);"
+            "      if (!info) return;"
+            "      e.preventDefault();"
+            "      const canvas = e.currentTarget.querySelector('.mv-2d-paint-canvas');"
+            "      const ctx = canvas ? canvas.getContext('2d') : null;"
+            "      if (ctx) {"
+            "        ctx.clearRect(0, 0, canvas.width, canvas.height);"
+            "        mvDrawBrushDot(ctx, info.u * canvas.width, info.v * canvas.height, info.rx, info.ry, tool);"
+            "      }"
+            "      mvBrushStroke = {"
+            "        id: paneId, el: e.currentTarget, trigger: triggerFn, mode: tool,"
+            "        canvas, ctx, rx: info.rx, ry: info.ry, points: [[info.u, info.v]],"
+            "      };"
+            "      try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}"
+            "      return;"
+            "    }"
             "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
             "    if (!uv) return;"
             "    e.preventDefault();"
@@ -1417,7 +1830,21 @@ def build_multiview_ui(wb):
             "    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (_) {}"
             "    mvEnqueue2D(paneId, uv[0], uv[1], true, triggerFn);"
             "  };"
-            "  window.__ecolocMv2DPointerMove = (e, paneId, triggerFn) => {"
+            "  window.__ecolocMv2DPointerMove = (e, paneId, triggerFn, tool, radiusMm, extW, extH, space) => {"
+            "    const info = mvUpdateBrushCursor(e.currentTarget, e.clientX, e.clientY, tool, radiusMm, extW, extH, space);"
+            "    if (mvBrushStroke && mvBrushStroke.id === paneId) {"
+            "      const uv = info ? [info.u, info.v] : window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
+            "      if (!uv) return;"
+            "      const pts = mvBrushStroke.points;"
+            "      const last = pts[pts.length - 1];"
+            "      if (Math.hypot(uv[0] - last[0], uv[1] - last[1]) < 0.0012) return;"
+            "      pts.push(uv);"
+            "      if (mvBrushStroke.ctx && mvBrushStroke.canvas) {"
+            "        const cw = mvBrushStroke.canvas.width, ch = mvBrushStroke.canvas.height;"
+            "        mvDrawBrushSeg(mvBrushStroke.ctx, last[0] * cw, last[1] * ch, uv[0] * cw, uv[1] * ch, mvBrushStroke.rx, mvBrushStroke.ry, mvBrushStroke.mode);"
+            "      }"
+            "      return;"
+            "    }"
             "    if (!mvDragPane || mvDragPane.id !== paneId) return;"
             "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
             "    if (!uv) return;"
@@ -1425,6 +1852,17 @@ def build_multiview_ui(wb):
             "    mvEnqueue2D(paneId, uv[0], uv[1], true, triggerFn);"
             "  };"
             "  window.__ecolocMv2DPointerUp = (e, paneId, triggerFn) => {"
+            "    if (mvBrushStroke && mvBrushStroke.id === paneId) {"
+            "      const stroke = mvBrushStroke;"
+            "      mvBrushStroke = null;"
+            "      if (stroke.ctx && stroke.canvas) {"
+            "        stroke.ctx.clearRect(0, 0, stroke.canvas.width, stroke.canvas.height);"
+            "      }"
+            "      if (stroke.points.length) {"
+            "        stroke.trigger('ecoloc_mv_tumor_stroke', [paneId, stroke.points]);"
+            "      }"
+            "      return;"
+            "    }"
             "    if (!mvDragPane || mvDragPane.id !== paneId) return;"
             "    const uv = window.__ecolocMv2DUV(e.currentTarget, e.clientX, e.clientY);"
             "    mvDragPane = null;"
@@ -1433,6 +1871,31 @@ def build_multiview_ui(wb):
             "      mv2DPending = { paneId, u: uv[0], v: uv[1], dragging: false, trigger: triggerFn };"
             "      mvFlush2D();"
             "    }"
+            "  };"
+            "  window.__ecolocMvRegisterKeys = (triggerFn) => {"
+            "    if (window.__ecolocMvKeysBound) return;"
+            "    window.__ecolocMvKeysBound = true;"
+            "    window.addEventListener('keydown', (e) => {"
+            "      const bar = document.getElementById('mv-brush-bar');"
+            "      if (!bar || bar.style.display === 'none') return;"
+            "      const tag = (e.target && e.target.tagName || '').toUpperCase();"
+            "      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;"
+            "      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {"
+            "        e.preventDefault();"
+            "        triggerFn(e.shiftKey ? 'ecoloc_mv_tumor_redo' : 'ecoloc_mv_tumor_undo');"
+            "      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {"
+            "        e.preventDefault();"
+            "        triggerFn('ecoloc_mv_tumor_redo');"
+            "      } else if (e.key === '[') {"
+            "        e.preventDefault();"
+            "        triggerFn('ecoloc_mv_brush_step', [-1.0]);"
+            "      } else if (e.key === ']') {"
+            "        e.preventDefault();"
+            "        triggerFn('ecoloc_mv_brush_step', [1.0]);"
+            "      } else if (e.key === 'Escape') {"
+            "        triggerFn('ecoloc_mv_brush_tool', ['navigate']);"
+            "      }"
+            "    });"
             "  };"
             "  window.__ecolocMv2DWheel = (e, paneId, triggerFn) => {"
             "    if (!e) return;"
@@ -1472,6 +1935,15 @@ def build_multiview_ui(wb):
                             "四视图 (3D+三切面)", id="mv-preset-quad", type="button", classes="quiet",
                             click=(mv.apply_preset, "['quad']"),
                         )
+                        html.Button(
+                            "{{ mv_tumor_dirty ? '病灶画笔 ●' : '病灶画笔' }}",
+                            id="mv-brush-toggle",
+                            type="button",
+                            classes="quiet",
+                            v_bind_class=("mv_brush_panel_open ? 'primary-soft' : ''",),
+                            click=mv.toggle_brush_panel,
+                            title="开启/收起 2D 切面病灶掩膜修整画笔工具栏",
+                        )
                     html.Button(
                         "双 3D 对比", id="mv-preset-dual3d", type="button", classes="quiet",
                         click=(mv.apply_preset, "['dual3d']"),
@@ -1489,6 +1961,131 @@ def build_multiview_ui(wb):
                         click=mv.sync_electrodes_now,
                     )
                     html.A("主工作台", href="/", classes="quiet", id="mv-back-main")
+
+            with html.Div(classes="mv-brush-bar", id="mv-brush-bar", v_show=("mv_brush_panel_open",)):
+                with html.Div(classes="mv-brush-group"):
+                    with html.Div(classes="mv-tool-seg", raw_attrs=['role="group"', 'aria-label="病灶画笔工具"']):
+                        html.Button(
+                            "浏览定位",
+                            id="mv-tool-navigate",
+                            type="button",
+                            classes="mv-tool-btn",
+                            v_bind_class=("mv_brush_tool === 'navigate' ? 'active' : ''",),
+                            click=(mv.set_brush_tool, "['navigate']"),
+                        )
+                        html.Button(
+                            "画笔补全",
+                            id="mv-tool-paint",
+                            type="button",
+                            classes="mv-tool-btn is-paint",
+                            v_bind_class=("mv_brush_tool === 'paint' ? 'active' : ''",),
+                            click=(mv.set_brush_tool, "['paint']"),
+                        )
+                        html.Button(
+                            "橡皮擦除",
+                            id="mv-tool-erase",
+                            type="button",
+                            classes="mv-tool-btn is-erase",
+                            v_bind_class=("mv_brush_tool === 'erase' ? 'active' : ''",),
+                            click=(mv.set_brush_tool, "['erase']"),
+                        )
+                    with html.Label(classes="mv-brush-radius"):
+                        html.Span("半径")
+                        html.Input(
+                            id="mv-brush-radius-slider",
+                            type="range",
+                            min=0.5,
+                            max=20.0,
+                            step=0.5,
+                            value=("mv_brush_radius",),
+                            input=(mv.set_brush_radius, "[$event.target.value]"),
+                            change=(mv.set_brush_radius, "[$event.target.value]"),
+                        )
+                        html.Span("{{ mv_brush_radius }} mm", classes="mono")
+                    with html.Label(
+                        classes="mv-brush-toggle",
+                        v_bind_class=("mv_brush_3d ? 'active' : ''",),
+                        title="开启后画笔以 3D 球形同时修整相邻切层；关闭则仅修整当前 2D 切层",
+                    ):
+                        html.Input(
+                            id="mv-brush-3d-cb",
+                            type="checkbox",
+                            checked=("mv_brush_3d",),
+                            change=(mv.set_brush_3d, "[$event.target.checked]"),
+                        )
+                        html.Span("3D 球形")
+                    with html.Label(
+                        classes="mv-brush-toggle",
+                        v_if=("mv_tumor_has_brain",),
+                        v_bind_class=("mv_brush_clip_brain ? 'active' : ''",),
+                        title="涂抹时限制在脑掩膜内，避免涂出颅外",
+                    ):
+                        html.Input(
+                            id="mv-brush-clip-cb",
+                            type="checkbox",
+                            checked=("mv_brush_clip_brain",),
+                            change=(mv.set_brush_clip_brain, "[$event.target.checked]"),
+                        )
+                        html.Span("限脑内")
+
+                with html.Div(classes="mv-brush-group"):
+                    html.Button(
+                        "孔洞填充",
+                        id="mv-tumor-fill-holes",
+                        type="button",
+                        classes="quiet",
+                        disabled=("mv_tumor_busy",),
+                        click=mv.tumor_fill_holes,
+                        title="填充三维病灶掩膜内部封闭空洞",
+                    )
+                    html.Button(
+                        "最大连通域",
+                        id="mv-tumor-keep-largest",
+                        type="button",
+                        classes="quiet",
+                        disabled=("mv_tumor_busy",),
+                        click=mv.tumor_keep_largest,
+                        title="仅保留体积最大的 26 连通病灶区域，清除孤立噪点",
+                    )
+                    html.Button(
+                        "撤销",
+                        id="mv-tumor-undo",
+                        type="button",
+                        classes="quiet",
+                        disabled=("!mv_tumor_can_undo || mv_tumor_busy",),
+                        click=mv.tumor_undo,
+                    )
+                    html.Button(
+                        "重做",
+                        id="mv-tumor-redo",
+                        type="button",
+                        classes="quiet",
+                        disabled=("!mv_tumor_can_redo || mv_tumor_busy",),
+                        click=mv.tumor_redo,
+                    )
+                    html.Button(
+                        "恢复原版",
+                        id="mv-tumor-restore",
+                        type="button",
+                        classes="quiet",
+                        disabled=("!mv_tumor_has_backup || mv_tumor_busy",),
+                        click=mv.tumor_restore_auto,
+                        title="恢复到自动分割原版掩膜（支持撤销）",
+                    )
+                    html.Span(
+                        "病灶 {{ mv_tumor_volume_ml }} mL · {{ mv_tumor_voxels }} 体素",
+                        id="mv-tumor-metrics",
+                        classes="mv-brush-metrics mono",
+                    )
+                    html.Button(
+                        "{{ mv_tumor_busy ? '保存中…' : (mv_tumor_dirty ? '保存掩膜' : '已保存') }}",
+                        id="mv-tumor-save",
+                        type="button",
+                        classes="primary",
+                        disabled=("!mv_tumor_can_save || !mv_tumor_dirty || mv_tumor_busy",),
+                        click=mv.tumor_save,
+                        title="原子写入病灶掩膜，首次保存自动保留 *.auto.nii.gz 原版备份并同步 3D/MNI",
+                    )
 
             with html.Main(
                 classes="mv-grid",
@@ -1709,11 +2306,15 @@ def build_multiview_ui(wb):
                         with html.Div(
                             classes="mv-pane-body mv-stage-2d",
                             v_show=(f"mv_pane_mode_{pid} !== '3d'",),
+                            v_bind_class=(
+                                f"(mv_brush_tool !== 'navigate' && ({pane_expr}.space || 'native_space') === 'native_space') ? 'is-brushing' : ''",
+                            ),
                             raw_attrs=[
-                                f'@pointerdown="window.__ecolocMv2DPointerDown($event, {pid}, trigger)"',
-                                f'@pointermove="window.__ecolocMv2DPointerMove($event, {pid}, trigger)"',
+                                f'@pointerdown="window.__ecolocMv2DPointerDown($event, {pid}, trigger, mv_brush_tool, mv_brush_radius, mv_pane_ext_w_{pid}, mv_pane_ext_h_{pid}, {pane_expr}.space || \'native_space\')"',
+                                f'@pointermove="window.__ecolocMv2DPointerMove($event, {pid}, trigger, mv_brush_tool, mv_brush_radius, mv_pane_ext_w_{pid}, mv_pane_ext_h_{pid}, {pane_expr}.space || \'native_space\')"',
                                 f'@pointerup="window.__ecolocMv2DPointerUp($event, {pid}, trigger)"',
                                 f'@pointercancel="window.__ecolocMv2DPointerUp($event, {pid}, trigger)"',
+                                f'@pointerleave="window.__ecolocMv2DPointerLeave($event.currentTarget)"',
                                 f'@wheel.prevent="window.__ecolocMv2DWheel($event, {pid}, trigger)"',
                             ],
                         ):
@@ -1735,6 +2336,8 @@ def build_multiview_ui(wb):
                                     ):
                                         html.Span(classes="mv-cross-h")
                                         html.Span(classes="mv-cross-v")
+                                    html.Canvas(classes="mv-2d-paint-canvas")
+                                    html.Div(classes="mv-2d-brush-cursor")
                             html.Span(
                                 f"{{{{ mv_pane_cursor_{pid} }}}}",
                                 classes="mv-pane-hud mono",
@@ -1755,8 +2358,8 @@ def build_multiview_ui(wb):
                     "提示：2D 切面支持拖拽十字光标与滚轮翻层；3D 窗口点击皮层表面同步定位 2D 切面。",
                     classes="field-label",
                 )
-        # Automatically initialize multiview panes once Vue mounts the template
-        client.ClientTriggers(mounted="trigger('ecoloc_mv_init')")
+        # Automatically initialize multiview panes and bind brush shortcuts once Vue mounts
+        client.ClientTriggers(mounted="trigger('ecoloc_mv_init'); window.__ecolocMvRegisterKeys && window.__ecolocMvRegisterKeys(trigger)")
 
 
 def build_power_ui(wb):

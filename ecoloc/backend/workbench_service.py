@@ -37,6 +37,7 @@ from .signals import mapped_interval
 from .slices import SliceRenderer
 from .t1_3d import T1Volume3D
 from .template import ArrayTemplate
+from .tumor_editor import TumorMaskEditor, create_tumor_mask_editor
 from .vascular_3d import VascularContinuousVolume, VascularVolume3D, _continuous_render_grid, _reduce_surface
 
 

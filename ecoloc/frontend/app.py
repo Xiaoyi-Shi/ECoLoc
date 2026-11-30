@@ -2798,6 +2798,62 @@ class Workbench:
         self._slice_renderer_key = None
         if hasattr(self, "multiview"):
             self.multiview._renderer_cache.clear()
+            self.multiview._pane_2d_last.clear()
+
+    def apply_edited_tumor(self, updated_case, tumor_mesh, *, invalidate_mni=False):
+        """Sync manually edited tumor mask & 3D mesh into main workbench, distances, and multiview 3D panes."""
+        self.case = updated_case
+        self.has_tumor_mask = any(item.label == "病灶掩膜" for item in updated_case.masks)
+        self.has_distances = bool(updated_case.masks or updated_case.measurement_surfaces)
+        self.state.has_analysis_tab = bool(
+            self.has_distances or self.power_table or self.recording or self.saved_analyses()
+        )
+        self.has_tumor_placement = has_tumor_placement_surface(updated_case)
+        self.state.has_tumor_placement = self.has_tumor_placement
+        self._invalidate_slice_renderer()
+
+        layers = list(self.state.layers or ())
+        existing = next((item for item in layers if item.get("id") == "tumor"), None)
+        color = existing.get("color", "#e6ae79") if existing is not None else "#e6ae79"
+        opacity = float(existing.get("opacity", 0.42)) if existing is not None else 0.42
+        visible = bool(existing.get("visible", True)) if existing is not None else True
+        wireframe = bool(existing.get("wireframe", False)) if existing is not None else False
+        added_ids = ()
+
+        if tumor_mesh is not None and tumor_mesh.n_cells > 0:
+            self.scene.add_static_layer(
+                "tumor",
+                tumor_mesh,
+                color=color,
+                opacity=opacity,
+                visible=visible,
+                wireframe=wireframe,
+                max_faces=68000,
+            )
+            if existing is None:
+                layers.append({
+                    "id": "tumor",
+                    "label": "病灶掩膜",
+                    "visible": True,
+                    "opacity": opacity,
+                    "color": color,
+                    "wireframe": False,
+                    "is_volume": False,
+                    "placement_surface": False,
+                })
+                self.state.layers = self._organize_layers(layers)
+                self._sync_layers_summary()
+                added_ids = ("tumor",)
+        else:
+            self.scene.remove_layer("tumor")
+            if existing is not None:
+                self.state.layers = self._organize_layers([item for item in layers if item.get("id") != "tumor"])
+                self._sync_layers_summary()
+
+        if self.view is not None:
+            self.view.update()
+        if hasattr(self, "multiview"):
+            self.multiview.on_layers_updated(added_layer_ids=added_ids, invalidate_2d=bool(invalidate_mni))
 
     @staticmethod
     def _parse_slice_window(low_raw, high_raw):

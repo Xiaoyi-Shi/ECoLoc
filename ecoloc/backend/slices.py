@@ -30,11 +30,18 @@ def _draw_orientation_labels(draw, width, height, top, bottom, left, right):
         draw.text((x, y), text, fill="#d4efe8")
 
 
-class SliceRenderer:
-    """Cache canonical MRI data and static masks for fast three-plane inspection."""
+def _plane_axes(label):
+    for name, axis, *_ in SLICE_PLANES:
+        if name == label:
+            first, second = (i for i in range(3) if i != axis)
+            return axis, first, second
+    raise ValueError("未知的切片方向")
 
-    def __init__(self, reference, static_masks=(), *, window=None):
-        image = nib.as_closest_canonical(reference)
+
+class _SliceGeometry:
+    def __init__(self, reference, image=None):
+        if image is None:
+            image = nib.as_closest_canonical(reference)
         original = nib.orientations.io_orientation(reference.affine)
         canonical = nib.orientations.io_orientation(image.affine)
         self.orientation = nib.orientations.ornt_transform(original, canonical)
@@ -42,6 +49,46 @@ class SliceRenderer:
         self.affine = image.affine
         self.inv_affine = np.linalg.inv(self.affine)
         self.spacing = np.asarray(nib.affines.voxel_sizes(image.affine), dtype=float)
+
+    def _voxel_index(self, point):
+        point = np.asarray(point, dtype=float)
+        if point.shape != (3,) or not np.isfinite(point).all():
+            raise ValueError("切片坐标须为有限的三维 RAS 点")
+        index = np.rint(nib.affines.apply_affine(self.inv_affine, point))
+        if np.any(index < 0) or np.any(index >= self.shape):
+            return None
+        return index.astype(int)
+
+    def _slice_position(self, label, anchor_ras):
+        _, first, second = _plane_axes(label)
+        index = self._voxel_index(anchor_ras)
+        if index is None:
+            raise ValueError("当前切片坐标超出影像范围")
+        return index, first, second
+
+    def _slice_indices(self, label, anchor_ras, points_uv):
+        index, first, second = self._slice_position(label, anchor_ras)
+        try:
+            uv = np.asarray(points_uv, dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("切片图像坐标须在 0 到 1 之间") from exc
+        if (uv.ndim != 2 or uv.shape[1] != 2 or not len(uv)
+                or not np.isfinite(uv).all() or np.any((uv < 0) | (uv > 1))):
+            raise ValueError("切片图像坐标须在 0 到 1 之间")
+        width, height = self.shape[first], self.shape[second]
+        pixels = np.minimum((uv * [width, height]).astype(int), [width - 1, height - 1])
+        indices = np.tile(index, (len(uv), 1))
+        indices[:, first] = pixels[:, 0]
+        indices[:, second] = height - 1 - pixels[:, 1]
+        return 3 - first - second, indices
+
+
+class SliceRenderer(_SliceGeometry):
+    """Cache canonical MRI data and static masks for fast three-plane inspection."""
+
+    def __init__(self, reference, static_masks=(), *, window=None):
+        image = nib.as_closest_canonical(reference)
+        super().__init__(reference, image)
         data = np.asarray(image.dataobj, dtype=np.float32)
         valid = np.isfinite(data)
         self.window_range = (float(np.min(data, where=valid, initial=np.inf)),
@@ -87,38 +134,14 @@ class SliceRenderer:
         self._dynamic_cache = active
         return result
 
-    def _voxel_index(self, point):
-        point = np.asarray(point, dtype=float)
-        if point.shape != (3,) or not np.isfinite(point).all():
-            raise ValueError("切片坐标须为有限的三维 RAS 点")
-        index = np.rint(nib.affines.apply_affine(self.inv_affine, point))
-        if np.any(index < 0) or np.any(index >= self.shape):
-            return None
-        return index.astype(int)
-
-    def _slice_position(self, label, anchor_ras):
-        axis = next((axis for name, axis, *_ in SLICE_PLANES if name == label), None)
-        if axis is None:
-            raise ValueError("未知的切片方向")
-        index = self._voxel_index(anchor_ras)
-        if index is None:
-            raise ValueError("当前切片坐标超出影像范围")
-        first, second = (i for i in range(3) if i != axis)
-        return index, first, second
+    def plane_extent_mm(self, label: str) -> tuple[float, float]:
+        _, first, second = _plane_axes(label)
+        return float(self.shape[first] * self.spacing[first]), float(self.shape[second] * self.spacing[second])
 
     def point_from_slice(self, label, anchor_ras, u, v):
         """Map a position in the displayed image to the voxel centre on its current plane."""
-        index, first, second = self._slice_position(label, anchor_ras)
-        try:
-            uv = np.asarray([u, v], dtype=float)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("切片图像坐标须在 0 到 1 之间") from exc
-        if uv.shape != (2,) or not np.isfinite(uv).all() or np.any((uv < 0) | (uv > 1)):
-            raise ValueError("切片图像坐标须在 0 到 1 之间")
-        width, height = self.shape[first], self.shape[second]
-        index[first] = min(int(uv[0] * width), width - 1)
-        index[second] = height - 1 - min(int(uv[1] * height), height - 1)
-        return tuple(map(float, nib.affines.apply_affine(self.affine, index)))
+        _, indices = self._slice_indices(label, anchor_ras, [(u, v)])
+        return tuple(map(float, nib.affines.apply_affine(self.affine, indices[0])))
 
     def step_on_slice(self, label, anchor_ras, step_u, step_v):
         """Move by whole voxels in display directions, clamped to the current plane."""
@@ -140,17 +163,17 @@ class SliceRenderer:
             self._render_planes(point, dynamic_masks, draw_crosshair=True)
         ]
 
-    def render_view(self, point, dynamic_masks=(), *, previous_point=None):
+    def render_view(self, point, dynamic_masks=(), *, previous_point=None, filled_labels=()):
         """Return (label, PNG or None, cursor u, cursor v) for each displayed plane.
 
         Pass previous_point only when the viewer already holds the planes from
-        this renderer with the same masks. Planes at the same index omit the PNG.
+        this renderer with the same masks and fill settings. Planes at the same index omit the PNG.
         """
         return self._render_planes(
-            point, dynamic_masks, draw_crosshair=False, previous_point=previous_point,
+            point, dynamic_masks, draw_crosshair=False, previous_point=previous_point, filled_labels=filled_labels,
         )
 
-    def _render_planes(self, point, dynamic_masks, *, draw_crosshair, previous_point=None):
+    def _render_planes(self, point, dynamic_masks, *, draw_crosshair, previous_point=None, filled_labels=()):
         if self.intensity is None:
             return []
         index = self._voxel_index(point)
@@ -158,6 +181,7 @@ class SliceRenderer:
             return []
         previous = self._voxel_index(previous_point) if previous_point is not None else None
         aligned = (*self.static_masks, *self._reorient_dynamic(dynamic_masks))
+        filled_labels = frozenset(filled_labels)
         slices = []
         for label, axis, top_tag, bottom_tag, left_tag, right_tag in SLICE_PLANES:
             first_axis, second_axis = (i for i in range(3) if i != axis)
@@ -171,8 +195,11 @@ class SliceRenderer:
             selection = tuple(index[i] if i == axis else slice(None) for i in range(3))
             layer = self.intensity[selection].T[::-1]
             rgb = np.repeat(layer[..., None], 3, axis=-1)
-            for _, mask, color in aligned:
-                region = mask[selection].T[::-1]
+            regions = [(name, mask[selection].T[::-1], color) for name, mask, color in aligned]
+            for name, region, color in regions:
+                if name in filled_labels:
+                    rgb[region] = np.rint(.72 * rgb[region] + .28 * np.asarray(color)).astype(np.uint8)
+            for _, region, color in regions:
                 rgb[region & ~binary_erosion(region)] = color
             frame = Image.fromarray(np.ascontiguousarray(rgb))
             s_first, s_second = self.spacing[first_axis], self.spacing[second_axis]

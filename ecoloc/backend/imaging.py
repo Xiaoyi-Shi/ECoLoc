@@ -56,7 +56,7 @@ class MaskVolume:
     affine: np.ndarray
 
     @classmethod
-    def read(cls, path: Path, label, *, positive_intensity=False, reference=None):
+    def read(cls, path: Path, label, *, positive_intensity=False, reference=None, allow_uniform=False):
         image = nib.load(path)
         if len(image.shape) != 3:
             raise ValueError(f"{label} 必须是三维体积")
@@ -70,7 +70,7 @@ class MaskVolume:
         if not positive_intensity and np.any((data != 0) & (data != 1)):
             raise ValueError(f"{label} 须为二值掩膜")
         mask = data > 0
-        if not mask.any() or mask.all():
+        if not allow_uniform and (not mask.any() or mask.all()):
             raise ValueError(f"{label} 没有可用的前景与背景")
         return cls(label, mask, affine_ok(image.affine))
 

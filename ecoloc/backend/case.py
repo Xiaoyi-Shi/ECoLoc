@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 
 _case_manifest_lock = Lock()
+NATIVE_TUMOR_SURFACE = "native_space/surfaces/tumor.vtp"
 
 
 @dataclass(frozen=True)
@@ -468,9 +469,10 @@ def load_manifest(path, photo_paths=()):
             continue
         mask_path = case_asset_path(root, data[kind])
         if kind != "vascular" or (method is None and not any(mask_path == result.mask for result in named_vascular)):
-            mask = MaskVolume.read(mask_path, label, reference=t1)
-            layers.append(Layer(kind, label, mask.surface(), color, .62))
-            masks.append(mask)
+            mask = MaskVolume.read(mask_path, label, reference=t1, allow_uniform=kind == "tumor")
+            if kind != "tumor" or mask.mask.any():
+                layers.append(Layer(kind, label, mask.surface(), color, .62))
+                masks.append(mask)
         files[kind] = {"sha256": file_hash(mask_path)}
     measurement_surfaces = []
     for kind, label, color in (("tumor", "病灶表面", "#e6ae79"), ("vascular", "血管表面", "#7bcfd0")):
@@ -479,6 +481,9 @@ def load_manifest(path, photo_paths=()):
             continue
         definition = data[key]
         source = case_asset_path(root, definition["path"])
+        if (kind == "tumor" and "tumor" in data and not any(mask.label == "病灶掩膜" for mask in masks)
+                and source == case_asset_path(root, NATIVE_TUMOR_SURFACE) and not source.exists()):
+            continue
         if kind == "vascular" and (method is not None or any(source == result.surface for result in named_vascular)):
             files[key] = {"sha256": file_hash(source), "input_frame": definition["frame"]}
             continue
