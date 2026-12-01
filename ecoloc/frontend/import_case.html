@@ -35,6 +35,7 @@
               <button class="mode-tab-btn active" id="mode-tab-batch" type="button" role="tab" aria-selected="true">批量患者</button>
               <button class="mode-tab-btn" id="mode-tab-single" type="button" role="tab" aria-selected="false">单个患者</button>
             </div>
+            <button class="quiet" id="guided-models-btn" type="button" aria-expanded="false">模型管理</button>
             <button class="quiet" id="guided-runtime-cfg-btn" type="button" aria-expanded="false">环境配置</button>
             <button class="quiet" id="guided-refresh-caps-btn" type="button">刷新环境</button>
           </div>
@@ -89,6 +90,24 @@
                 <button class="primary" id="rt-save-btn" type="submit">保存并重新检测</button>
               </div>
             </form>
+          </div>
+          <div id="model-manager-panel" class="model-manager-panel" hidden>
+            <div class="runtime-subhead">
+              <div class="model-manager-heading">
+                <strong>外部模型权重管理（<code id="mm-models-dir">ecoloc-models</code>）</strong>
+                <span class="field-label" id="mm-summary-text">正在检查模型权重与 SHA-256 状态…</span>
+              </div>
+              <div class="model-manager-actions">
+                <button class="primary" id="mm-download-all-btn" type="button">一键下载缺失核心模型</button>
+                <button class="quiet case-danger" id="mm-cancel-btn" type="button" hidden>停止下载</button>
+                <button class="quiet" id="mm-refresh-btn" type="button">重新校验</button>
+              </div>
+            </div>
+            <div id="mm-manual-alert" class="model-manual-alert" role="alert" hidden></div>
+            <p id="mm-feedback" class="import-feedback" role="status" aria-live="polite"></p>
+            <div id="mm-models-list" class="model-cards-grid">
+              <span class="field-label">正在读取模型列表…</span>
+            </div>
           </div>
         </div>
 
@@ -689,6 +708,16 @@
     const guidedCapsList = document.querySelector('#guided-caps-list');
     const guidedCapsWarning = document.querySelector('#guided-caps-warning');
     const guidedRefreshCapsBtn = document.querySelector('#guided-refresh-caps-btn');
+    const guidedModelsBtn = document.querySelector('#guided-models-btn');
+    const modelManagerPanel = document.querySelector('#model-manager-panel');
+    const mmModelsDirEl = document.querySelector('#mm-models-dir');
+    const mmSummaryText = document.querySelector('#mm-summary-text');
+    const mmDownloadAllBtn = document.querySelector('#mm-download-all-btn');
+    const mmCancelBtn = document.querySelector('#mm-cancel-btn');
+    const mmRefreshBtn = document.querySelector('#mm-refresh-btn');
+    const mmManualAlert = document.querySelector('#mm-manual-alert');
+    const mmFeedback = document.querySelector('#mm-feedback');
+    const mmModelsList = document.querySelector('#mm-models-list');
     const guidedRuntimeCfgBtn = document.querySelector('#guided-runtime-cfg-btn');
     const runtimeConfigPanel = document.querySelector('#runtime-config-panel');
     const runtimeDiagList = document.querySelector('#runtime-diag-list');
@@ -972,10 +1001,486 @@
 
     function setRuntimePanelOpen(open) {
       if (!runtimeConfigPanel) return;
+      if (open && modelManagerPanel && !modelManagerPanel.hidden) {
+        setModelPanelOpen(false);
+      }
       runtimeConfigPanel.hidden = !open;
       if (guidedRuntimeCfgBtn) {
         guidedRuntimeCfgBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
         guidedRuntimeCfgBtn.textContent = open ? '收起环境配置' : '环境配置';
+      }
+    }
+
+    let currentModelsData = null;
+    let modelPollTimer = null;
+    let modelWasBusy = false;
+    const openModelImports = new Set();
+    const modelImportDrafts = new Map();
+
+    function formatModelBytes(bytes) {
+      const val = Number(bytes || 0);
+      if (!Number.isFinite(val) || val <= 0) return '0 MB';
+      if (val < 1024 * 1024) return `${(val / 1024).toFixed(0)} KB`;
+      if (val >= 1024 * 1024 * 1024) return `${(val / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+      return `${(val / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function updateModelsNavButton(data) {
+      if (!guidedModelsBtn) return;
+      const isOpen = modelManagerPanel && !modelManagerPanel.hidden;
+      guidedModelsBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      const summary = data?.summary || null;
+      const busy = Boolean(data?.busy);
+      const missingCore = summary ? Math.max(0, Number(summary.core_total || 0) - Number(summary.core_ready || 0)) : 0;
+      guidedModelsBtn.classList.toggle('is-downloading', busy);
+      guidedModelsBtn.classList.toggle('is-attention', !busy && missingCore > 0);
+      if (isOpen) {
+        guidedModelsBtn.textContent = busy ? '收起模型管理（下载中…）' : '收起模型管理';
+      } else if (busy) {
+        guidedModelsBtn.textContent = '模型下载中…';
+      } else if (summary && missingCore > 0) {
+        guidedModelsBtn.textContent = `模型管理（缺 ${missingCore}）`;
+      } else if (summary && summary.core_total) {
+        guidedModelsBtn.textContent = `模型管理（${summary.core_ready}/${summary.core_total}）`;
+      } else {
+        guidedModelsBtn.textContent = '模型管理';
+      }
+    }
+
+    function setModelPanelOpen(open) {
+      if (!modelManagerPanel) return;
+      if (open && runtimeConfigPanel && !runtimeConfigPanel.hidden) {
+        setRuntimePanelOpen(false);
+      }
+      modelManagerPanel.hidden = !open;
+      updateModelsNavButton(currentModelsData);
+      if (open && !currentModelsData) {
+        loadModels(false);
+      }
+    }
+
+    function scheduleModelPoll(busy) {
+      if (modelPollTimer !== null) {
+        clearTimeout(modelPollTimer);
+        modelPollTimer = null;
+      }
+      if (busy) {
+        modelPollTimer = setTimeout(() => {
+          modelPollTimer = null;
+          loadModels(false, true);
+        }, 700);
+      }
+    }
+
+    function renderModelsPanel(data) {
+      if (!data || typeof data !== 'object') return;
+      const prevBusy = modelWasBusy;
+      currentModelsData = data;
+      modelWasBusy = Boolean(data.busy);
+      updateModelsNavButton(data);
+
+      if (mmModelsDirEl && data.models_dir) {
+        mmModelsDirEl.textContent = data.models_dir;
+      }
+      const models = Array.isArray(data.models) ? data.models : [];
+      const summary = data.summary || {
+        core_total: models.filter((m) => m.core !== false).length,
+        core_ready: models.filter((m) => m.core !== false && m.ready).length,
+        total: models.length,
+        ready: models.filter((m) => m.ready).length,
+      };
+      const missingCore = Math.max(0, summary.core_total - summary.core_ready);
+      const missingAutoCore = models.filter((m) => m.core !== false && !m.ready && m.auto_downloadable).length;
+
+      if (mmSummaryText) {
+        if (data.busy) {
+          const active = models.find((m) => m.id === data.active_model_id);
+          mmSummaryText.textContent = data.cancel_requested
+            ? '正在停止模型下载，等待当前文件收尾…'
+            : `正在后台下载：${active?.label || data.active_model_id || '模型权重'}（完成后自动校验 SHA-256）`;
+        } else if (missingCore === 0) {
+          mmSummaryText.textContent = `核心模型 ${summary.core_ready}/${summary.core_total} 已全部就绪（总计 ${summary.ready}/${summary.total} 已通过 SHA-256 校验）`;
+        } else {
+          mmSummaryText.textContent = `核心模型 ${summary.core_ready}/${summary.core_total} 已就绪，缺失 ${missingCore} 项（其中 ${missingAutoCore} 项支持一键自动下载）`;
+        }
+      }
+
+      if (mmDownloadAllBtn) {
+        mmDownloadAllBtn.disabled = Boolean(data.busy) || missingCore === 0;
+        mmDownloadAllBtn.textContent = data.busy
+          ? '下载中…'
+          : (missingCore === 0 ? '核心模型已齐全' : `一键下载缺失核心模型（${missingCore}）`);
+      }
+      if (mmCancelBtn) {
+        mmCancelBtn.hidden = !data.busy;
+        mmCancelBtn.disabled = Boolean(data.cancel_requested);
+        mmCancelBtn.textContent = data.cancel_requested ? '正在停止…' : '停止下载';
+      }
+      if (mmRefreshBtn) {
+        mmRefreshBtn.disabled = Boolean(data.busy);
+      }
+
+      const failedModels = models.filter((m) => !m.ready && m.download?.state === 'failed');
+      const manualModels = models.filter((m) => !m.ready && m.download?.state === 'manual_required');
+      if (mmManualAlert) {
+        if (failedModels.length || manualModels.length) {
+          mmManualAlert.hidden = false;
+          mmManualAlert.innerHTML = '';
+          const heading = document.createElement('strong');
+          heading.textContent = failedModels.length
+            ? '部分模型自动下载失败，请改为手动下载并导入'
+            : '以下模型需要从官方渠道手动下载后导入';
+          mmManualAlert.append(heading);
+          const desc = document.createElement('span');
+          const names = [...failedModels, ...manualModels].map((m) => m.label || m.id).join('、');
+          desc.textContent = `受影响模型：${names}。请点击下方卡片中的「官方下载 ↗」链接下载对应文件，再通过卡片内的「本地导入」粘贴文件或文件夹路径即可完成 SHA-256 校验安装。`;
+          mmManualAlert.append(desc);
+        } else {
+          mmManualAlert.hidden = true;
+          mmManualAlert.innerHTML = '';
+        }
+      }
+
+      if (mmModelsList) {
+        // Snapshot any focused/typed local import drafts before re-rendering
+        for (const inp of mmModelsList.querySelectorAll('input[data-model-import-input]')) {
+          modelImportDrafts.set(inp.dataset.modelImportInput, inp.value);
+        }
+        mmModelsList.innerHTML = '';
+        for (const model of models) {
+          const dl = model.download || {};
+          const dlState = dl.state || 'idle';
+          const isRunning = dlState === 'downloading' || dlState === 'verifying' || dlState === 'queued';
+          const isFailed = !model.ready && dlState === 'failed';
+          const isManual = !model.ready && (dlState === 'manual_required' || !model.auto_downloadable);
+
+          if (isFailed || dlState === 'manual_required') {
+            openModelImports.add(model.id);
+          }
+
+          const card = document.createElement('div');
+          card.className = 'model-card'
+            + (model.ready ? ' is-ready' : '')
+            + (isRunning ? ' is-active' : '')
+            + (isFailed ? ' is-failed' : '')
+            + (!isFailed && isManual ? ' is-manual' : '');
+          card.dataset.modelId = model.id;
+
+          const head = document.createElement('div');
+          head.className = 'model-card-head';
+          const titleWrap = document.createElement('div');
+          titleWrap.className = 'model-card-title';
+          const title = document.createElement('strong');
+          title.textContent = model.label || model.id;
+          const idTag = document.createElement('span');
+          idTag.className = 'model-id-tag mono';
+          idTag.textContent = model.id;
+          titleWrap.append(title, idTag);
+          if (model.core === false) {
+            const optBadge = document.createElement('span');
+            optBadge.className = 'badge';
+            optBadge.textContent = '可选';
+            titleWrap.append(optBadge);
+          }
+
+          const statusPill = document.createElement('span');
+          if (dlState === 'downloading') {
+            statusPill.className = 'badge badge-live';
+            statusPill.textContent = dl.percent != null ? `下载中 ${Math.round(dl.percent)}%` : '下载中…';
+          } else if (dlState === 'verifying') {
+            statusPill.className = 'badge badge-live';
+            statusPill.textContent = 'SHA-256 校验中…';
+          } else if (dlState === 'queued') {
+            statusPill.className = 'badge';
+            statusPill.textContent = '排队等待';
+          } else if (model.ready) {
+            statusPill.className = 'badge badge-live';
+            statusPill.textContent = '已就绪';
+          } else if (dlState === 'failed') {
+            statusPill.className = 'badge badge-err';
+            statusPill.textContent = '下载失败 · 请手动下载';
+          } else if (dlState === 'manual_required' || !model.auto_downloadable) {
+            statusPill.className = 'badge badge-warn';
+            statusPill.textContent = '需手动下载';
+          } else if (dlState === 'cancelled') {
+            statusPill.className = 'badge badge-warn';
+            statusPill.textContent = '已取消';
+          } else {
+            statusPill.className = 'badge';
+            statusPill.textContent = '未下载';
+          }
+          head.append(titleWrap, statusPill);
+          card.append(head);
+
+          const meta = document.createElement('div');
+          meta.className = 'model-card-meta';
+          const reqFiles = Array.isArray(model.required_files) ? model.required_files : Object.keys(model.files || {});
+          const metaParts = [
+            model.stage || '',
+            model.version ? `v${model.version}` : '',
+            model.approx_size_mb ? `约 ${model.approx_size_mb} MB` : '',
+            reqFiles.length ? `${reqFiles.length} 个文件` : '',
+            model.license || '',
+          ].filter(Boolean);
+          meta.textContent = metaParts.join(' · ');
+          card.append(meta);
+
+          if (isRunning) {
+            const progBox = document.createElement('div');
+            progBox.className = 'model-progress-box';
+            const progHead = document.createElement('div');
+            progHead.className = 'model-progress-head';
+            const left = document.createElement('span');
+            if (dlState === 'queued') {
+              left.textContent = '等待前序模型下载完成…';
+            } else if (dlState === 'verifying') {
+              left.textContent = '下载完成，正在核验 64 位 SHA-256 并原子写入…';
+            } else {
+              const fIdx = dl.file_index || 1;
+              const fCnt = dl.file_count || reqFiles.length || 1;
+              left.textContent = `正在下载 ${dl.current_file || ''} (${fIdx}/${fCnt})`;
+            }
+            const right = document.createElement('span');
+            right.className = 'mono';
+            if (dlState === 'downloading') {
+              right.textContent = dl.total_bytes
+                ? `${formatModelBytes(dl.downloaded_bytes)} / ${formatModelBytes(dl.total_bytes)}`
+                : formatModelBytes(dl.downloaded_bytes);
+            }
+            progHead.append(left, right);
+            const track = document.createElement('div');
+            track.className = 'model-progress-track';
+            const fill = document.createElement('div');
+            const indeterminate = dlState !== 'downloading' || dl.percent == null;
+            fill.className = 'model-progress-fill' + (indeterminate ? ' is-indeterminate' : '');
+            if (!indeterminate) {
+              fill.style.width = `${Math.max(2, Math.min(100, Number(dl.percent)))}%`;
+            }
+            track.append(fill);
+            progBox.append(progHead, track);
+            card.append(progBox);
+          }
+
+          if (!model.ready && (isFailed || isManual || dlState === 'cancelled')) {
+            const alertBox = document.createElement('div');
+            alertBox.className = 'model-alert-box';
+            const msg = document.createElement('div');
+            if (isFailed) {
+              msg.textContent = `自动下载失败：${dl.error || '网络连接中断或校验失败'}。${dl.manual_hint || '请手动下载后通过下方「本地导入」安装。'}`;
+            } else if (dlState === 'cancelled') {
+              msg.textContent = '已取消自动下载，可点击「重试自动下载」或手动下载后本地导入。';
+            } else {
+              msg.textContent = dl.manual_hint || model.manual_note || '该模型需从官方页面手动下载后通过下方「本地导入」完成校验安装。';
+            }
+            alertBox.append(msg);
+            if (reqFiles.length) {
+              const filesLine = document.createElement('div');
+              filesLine.className = 'model-alert-files mono';
+              filesLine.textContent = `所需文件：${reqFiles.join(', ')}`;
+              alertBox.append(filesLine);
+            }
+            if (model.manual_url) {
+              const link = document.createElement('a');
+              link.className = 'model-alert-link';
+              link.href = model.manual_url;
+              link.target = '_blank';
+              link.rel = 'noopener noreferrer';
+              link.textContent = '前往官方下载页面手动下载 ↗';
+              alertBox.append(link);
+            }
+            card.append(alertBox);
+          }
+
+          const actions = document.createElement('div');
+          actions.className = 'model-card-actions';
+          if (model.auto_downloadable && !model.ready) {
+            const dlBtn = document.createElement('button');
+            dlBtn.type = 'button';
+            dlBtn.className = 'primary-soft model-mini-btn';
+            dlBtn.disabled = Boolean(data.busy);
+            dlBtn.textContent = (isFailed || dlState === 'cancelled') ? '重试自动下载' : '自动下载';
+            dlBtn.addEventListener('click', () => startModelDownload([model.id]));
+            actions.append(dlBtn);
+          }
+          if (model.manual_url) {
+            const manualLink = document.createElement('a');
+            manualLink.className = 'quiet model-mini-link';
+            manualLink.href = model.manual_url;
+            manualLink.target = '_blank';
+            manualLink.rel = 'noopener noreferrer';
+            manualLink.textContent = '官方下载 ↗';
+            actions.append(manualLink);
+          }
+          const toggleImportBtn = document.createElement('button');
+          toggleImportBtn.type = 'button';
+          toggleImportBtn.className = 'quiet model-mini-btn';
+          toggleImportBtn.disabled = isRunning;
+          toggleImportBtn.textContent = openModelImports.has(model.id) ? '收起导入' : '本地导入';
+          toggleImportBtn.addEventListener('click', () => {
+            if (openModelImports.has(model.id)) openModelImports.delete(model.id);
+            else openModelImports.add(model.id);
+            renderModelsPanel(currentModelsData);
+          });
+          actions.append(toggleImportBtn);
+          card.append(actions);
+
+          if (openModelImports.has(model.id)) {
+            const importRow = document.createElement('div');
+            importRow.className = 'model-import-row';
+            const pathInput = document.createElement('input');
+            pathInput.type = 'text';
+            pathInput.className = 'mono';
+            pathInput.dataset.modelImportInput = model.id;
+            pathInput.value = modelImportDrafts.get(model.id) || '';
+            pathInput.placeholder = reqFiles.length > 1
+              ? (model.archive_sha256 ? '粘贴官方 .zip 或含所需文件的文件夹绝对路径' : '粘贴包含上述全部文件的本机文件夹路径')
+              : `粘贴 ${reqFiles[0] || '权重文件'} 的本机绝对路径`;
+            pathInput.addEventListener('input', () => {
+              modelImportDrafts.set(model.id, pathInput.value);
+            });
+            const importBtn = document.createElement('button');
+            importBtn.type = 'button';
+            importBtn.className = 'primary-soft model-mini-btn';
+            importBtn.disabled = isRunning;
+            importBtn.textContent = '导入校验';
+            importBtn.addEventListener('click', () => importLocalModel(model.id, pathInput.value.trim(), importBtn));
+            importRow.append(pathInput, importBtn);
+            card.append(importRow);
+          }
+
+          mmModelsList.append(card);
+        }
+      }
+
+      scheduleModelPoll(Boolean(data.busy));
+      if (prevBusy && !data.busy) {
+        if (failedModels.length) {
+          setBoxFeedback(mmFeedback, `下载任务已结束：${failedModels.length} 项自动下载失败，请按上方提示手动下载并导入。`, true);
+        } else if (manualModels.length) {
+          setBoxFeedback(mmFeedback, '可自动下载的模型已处理完毕；其余标记项请通过官方链接手动下载并导入。', false);
+        } else {
+          setBoxFeedback(mmFeedback, '模型下载与 SHA-256 校验已完成，正在刷新预处理能力状态…', false);
+        }
+        loadCapabilities();
+      }
+    }
+
+    async function loadModels(refresh = false, silent = false) {
+      if (mmRefreshBtn && !silent) {
+        mmRefreshBtn.disabled = true;
+        mmRefreshBtn.textContent = '校验中…';
+      }
+      try {
+        const url = refresh ? '/api/pipeline/models?refresh=1' : '/api/pipeline/models';
+        const res = await fetch(url, { cache: 'no-store' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (!silent) setBoxFeedback(mmFeedback, data.error || '读取模型状态失败。', true);
+          return;
+        }
+        renderModelsPanel(data);
+        if (refresh && !silent) {
+          setBoxFeedback(mmFeedback, '已完成模型目录 SHA-256 重新校验。', false);
+          loadCapabilities();
+        }
+      } catch (_) {
+        if (!silent) setBoxFeedback(mmFeedback, '与本机服务的连接中断。', true);
+      } finally {
+        if (mmRefreshBtn && !silent) {
+          mmRefreshBtn.disabled = Boolean(currentModelsData?.busy);
+          mmRefreshBtn.textContent = '重新校验';
+        }
+      }
+    }
+
+    async function startModelDownload(modelIds = 'all_missing') {
+      setBoxFeedback(mmFeedback, '正在启动后台模型下载…', false);
+      try {
+        const res = await fetch('/api/pipeline/models/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model_ids: modelIds }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setBoxFeedback(mmFeedback, data.error || '启动模型下载失败。', true);
+          return;
+        }
+        renderModelsPanel(data);
+        if (data.busy) {
+          setBoxFeedback(mmFeedback, '已启动后台下载，页面将实时更新进度并在完成后自动校验 SHA-256。', false);
+        } else {
+          const hasManual = (data.models || []).some((m) => !m.ready && m.download?.state === 'manual_required');
+          setBoxFeedback(
+            mmFeedback,
+            hasManual
+              ? '所选模型需手动下载，请点击卡片中的官方链接获取文件后使用「本地导入」。'
+              : '所选模型已就绪，无需重复下载。',
+            hasManual,
+          );
+        }
+      } catch (_) {
+        setBoxFeedback(mmFeedback, '与本机服务的连接中断。', true);
+      }
+    }
+
+    async function cancelModelDownload() {
+      if (mmCancelBtn) {
+        mmCancelBtn.disabled = true;
+        mmCancelBtn.textContent = '正在停止…';
+      }
+      try {
+        const res = await fetch('/api/pipeline/models/cancel', { method: 'POST' });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setBoxFeedback(mmFeedback, data.error || '停止下载失败。', true);
+          return;
+        }
+        renderModelsPanel(data);
+        setBoxFeedback(mmFeedback, '已请求停止模型下载…', false);
+      } catch (_) {
+        setBoxFeedback(mmFeedback, '与本机服务的连接中断。', true);
+      }
+    }
+
+    async function importLocalModel(modelId, sourcePath, btn) {
+      if (!sourcePath) {
+        setBoxFeedback(mmFeedback, '请先粘贴已手动下载的模型文件或目录绝对路径。', true);
+        return;
+      }
+      const prevText = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '校验中…';
+      }
+      setBoxFeedback(mmFeedback, `正在校验并导入 ${modelId}（计算 SHA-256 中，大文件请稍候）…`, false);
+      try {
+        const res = await fetch(`/api/pipeline/models/${encodeURIComponent(modelId)}/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source_path: sourcePath }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setBoxFeedback(mmFeedback, data.error || '本地导入失败，请检查路径与文件完整性。', true);
+          return;
+        }
+        modelImportDrafts.delete(modelId);
+        openModelImports.delete(modelId);
+        if (data.capabilities) {
+          applyCapabilitiesPayload(data.capabilities, false);
+        }
+        if (data.models) {
+          renderModelsPanel(data.models);
+        }
+        setBoxFeedback(mmFeedback, `模型 ${modelId} 导入并通过 SHA-256 校验，能力状态已同步刷新。`, false);
+      } catch (_) {
+        setBoxFeedback(mmFeedback, '与本机服务的连接中断。', true);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = prevText || '导入校验';
+        }
       }
     }
 
@@ -1690,8 +2195,25 @@
       syncAutoStepsFromSelection(false);
     }
 
-    guidedRefreshCapsBtn.addEventListener('click', loadCapabilities);
+    guidedRefreshCapsBtn.addEventListener('click', () => {
+      loadCapabilities();
+      loadModels(true, true);
+    });
     refreshCapsBtn.addEventListener('click', loadCapabilities);
+    if (guidedModelsBtn) {
+      guidedModelsBtn.addEventListener('click', () => {
+        setModelPanelOpen(modelManagerPanel ? modelManagerPanel.hidden : true);
+      });
+    }
+    if (mmDownloadAllBtn) {
+      mmDownloadAllBtn.addEventListener('click', () => startModelDownload('all_missing'));
+    }
+    if (mmCancelBtn) {
+      mmCancelBtn.addEventListener('click', cancelModelDownload);
+    }
+    if (mmRefreshBtn) {
+      mmRefreshBtn.addEventListener('click', () => loadModels(true, false));
+    }
     if (guidedRuntimeCfgBtn) {
       guidedRuntimeCfgBtn.addEventListener('click', () => {
         setRuntimePanelOpen(runtimeConfigPanel ? runtimeConfigPanel.hidden : true);
@@ -1728,6 +2250,7 @@
           } else if (data.runtime) {
             renderRuntimeConfig(data.runtime, true);
           }
+          loadModels(true, true);
           setBoxFeedback(runtimeConfigFeedback, '已保存并完成运行环境重检。', false);
         } catch (_) {
           setBoxFeedback(runtimeConfigFeedback, '与本机服务的连接中断。', true);
@@ -2715,6 +3238,7 @@
     if (activeModule === 'preprocess') {
       checkInitialStatus();
       loadCapabilities();
+      loadModels(false, true);
       loadJobs();
     }
   </script>

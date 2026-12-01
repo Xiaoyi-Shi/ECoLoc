@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from contextlib import suppress
 from html import escape
+import json
 from pathlib import Path
 import re
 import sys
@@ -598,6 +599,49 @@ class CaseImporter:
             return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(data)
 
+    async def pipeline_list_models(self, request):
+        refresh = request.query.get("refresh", "").strip().lower() in ("1", "true", "yes")
+        try:
+            data = await asyncio.to_thread(self.pipeline.list_models, refresh=refresh)
+        except (ValueError, OSError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(data)
+
+    async def pipeline_download_models(self, request):
+        self.check_origin(request)
+        try:
+            raw = (await request.text()).strip() if request.can_read_body else ""
+            payload = json.loads(raw) if raw else {}
+            if not isinstance(payload, dict):
+                raise ValueError("请求体必须是 JSON 对象。")
+            model_ids = payload.get("model_ids")
+            include_optional = bool(payload.get("include_optional", False))
+            data = await asyncio.to_thread(
+                self.pipeline.start_model_download, model_ids, include_optional=include_optional,
+            )
+        except (ValueError, OSError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(data)
+
+    async def pipeline_cancel_models(self, request):
+        self.check_origin(request)
+        try:
+            data = await asyncio.to_thread(self.pipeline.cancel_model_download)
+        except (ValueError, OSError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(data)
+
+    async def pipeline_import_model(self, request):
+        self.check_origin(request)
+        model_id = request.match_info["model_id"]
+        try:
+            payload = await self._read_json(request)
+            source_path = payload.get("source_path") if "source_path" in payload else payload.get("path", "")
+            data = await asyncio.to_thread(self.pipeline.import_local_model, model_id, source_path)
+        except (ValueError, KeyError, OSError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response(data)
+
     async def pipeline_inventory(self, request):
         self.check_origin(request)
         try:
@@ -772,6 +816,10 @@ def create_app(importer: CaseImporter):
     app.router.add_get("/api/pipeline/capabilities", importer.pipeline_capabilities)
     app.router.add_get("/api/pipeline/runtime-config", importer.pipeline_get_runtime_config)
     app.router.add_post("/api/pipeline/runtime-config", importer.pipeline_update_runtime_config)
+    app.router.add_get("/api/pipeline/models", importer.pipeline_list_models)
+    app.router.add_post("/api/pipeline/models/download", importer.pipeline_download_models)
+    app.router.add_post("/api/pipeline/models/cancel", importer.pipeline_cancel_models)
+    app.router.add_post("/api/pipeline/models/{model_id}/import", importer.pipeline_import_model)
     app.router.add_post("/api/pipeline/inventory", importer.pipeline_inventory)
     app.router.add_post("/api/pipeline/batch-inventory", importer.pipeline_batch_inventory)
     app.router.add_post("/api/pipeline/wildcard-inventory", importer.pipeline_wildcard_inventory)

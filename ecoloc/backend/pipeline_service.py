@@ -17,6 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Condition, Event, Lock, Thread
 from uuid import uuid4
+from zipfile import BadZipFile
 
 import nibabel as nib
 from nibabel.filebasedimages import ImageFileError
@@ -37,7 +38,7 @@ from .input_inventory import (
     patient_input_inventory, patient_volume_files, stage_dicom_source, volume_item,
 )
 from .job_store import JobStore
-from .model_registry import MODELS, disk_sha256
+from .model_registry import MODELS, ModelDownloadCancelled, ModelRegistry, disk_sha256
 from .parcellation import discover_fs_annots
 from .placement import atomic_json
 from .runtime_config import MNI_TEMPLATE, RuntimeConfig, config_path, path_exists, update_saved
@@ -75,6 +76,12 @@ STAGE1_QC_LOG = "第一步患者空间影像定稿完成，等待人工质控确
 BATCH_LIMIT = 200
 LARGE_VOLUME_VOXELS = 16_000_000
 SYNTH_FILES = {"t1": "SynthT1.mgz", "t2": "SynthT2.mgz", "flair": "SynthFLAIR.mgz"}
+MODEL_MANUAL_FALLBACK = "自动下载失败，请点击官方链接手动下载所需文件，并通过本页「本地导入」完成校验安装。"
+
+
+def _model_download_state(state="idle", **updates):
+    return {"state": state, "current_file": "", "file_index": 0, "file_count": 0,
+            "downloaded_bytes": 0, "total_bytes": None, "percent": None, "error": "", "manual_hint": "", **updates}
 
 
 class _Cancelled(Exception):
@@ -433,7 +440,8 @@ def _save_envelope(brain, path):
 
 
 class PipelineService:
-    def __init__(self, root, *, weights=None, threads=8, runner=None, mni_template=None, providers=None, models=None):
+    def __init__(self, root, *, weights=None, threads=8, runner=None, mni_template=None, providers=None, models=None,
+                 model_opener=None):
         self.root = Path(root).resolve()
         self.weights = Path(weights).resolve() if weights is not None else self.root.parent / "models" / "hd-bet"
         self._explicit_weights = weights is not None
@@ -444,6 +452,13 @@ class PipelineService:
         self._models = models
         self._runtime_config_path = config_path(self.root)
         self._runtime_config_lock = Lock()
+        self._model_lock = Lock()
+        self._model_download_states = {}
+        self._model_download_thread = None
+        self._model_cancel_event = None
+        self._model_active_id = None
+        self._model_local_imports = set()
+        self._model_opener = model_opener
         self._condition = Condition()
         self._closing = Event()
         self._cancelled = Event()
@@ -558,6 +573,159 @@ class PipelineService:
             update_saved(self._runtime_config_path, payload)
         report = self.capabilities()
         return {"runtime": report["runtime"], "capabilities": report}
+
+    def list_models(self, *, refresh: bool = False) -> dict:
+        """Report verified models and a snapshot of the current download batch."""
+        registry = ModelRegistry(self._runtime_config().models_dir)
+        with self._model_lock:
+            cancel = self._model_cancel_event
+            active_id = self._model_active_id
+            cancel_requested = cancel is not None and cancel.is_set()
+            snapshots = {model_id: (state, state.copy()) for model_id in MODELS
+                         if (state := self._model_download_states.get((registry.root, model_id))) is not None}
+        # Any successful downloads in the snapshot were installed before this disk check.
+        models = registry.status(cached=not refresh)
+        for model in models:
+            original, state = snapshots.get(model["id"], (None, None))
+            if state and model["ready"] and state["state"] in {"failed", "manual_required"}:
+                key = (registry.root, model["id"])
+                with self._model_lock:
+                    if self._model_download_states.get(key) is original:
+                        del self._model_download_states[key]
+                state = None
+            model["download"] = state if state is not None else _model_download_state()
+        return {"models_dir": str(registry.root), "busy": cancel is not None, "active_model_id": active_id,
+                "cancel_requested": cancel_requested,
+                "summary": {"core_total": sum(model["core"] for model in models),
+                            "core_ready": sum(model["core"] and model["ready"] for model in models),
+                            "total": len(models), "ready": sum(model["ready"] for model in models)},
+                "models": models}
+
+    def start_model_download(self, model_ids=None, *, include_optional: bool = False) -> dict:
+        """Queue a sequential download batch for explicit models or all missing models."""
+        all_missing = model_ids is None or model_ids == "all_missing"
+        if all_missing:
+            model_ids = [model.id for model in MODELS.values() if model.core or include_optional]
+        elif not isinstance(model_ids, list):
+            raise ValueError("请选择模型 ID 列表，或使用 all_missing。")
+        for model_id in model_ids:
+            if not isinstance(model_id, str) or model_id not in MODELS:
+                raise ValueError(f"未知模型：{model_id}")
+        model_ids = list(dict.fromkeys(model_ids))
+
+        registry = ModelRegistry(self._runtime_config().models_dir)
+        with self._model_lock:
+            if self._closing.is_set():
+                raise ValueError("服务正在关闭，无法下载模型。")
+            if self._model_cancel_event is not None:
+                raise ValueError("已有模型下载任务正在运行。")
+            if any((registry.root, model_id) in self._model_local_imports for model_id in model_ids):
+                raise ValueError("所选模型正在本地导入，请等待导入完成后再下载。")
+            queued = []
+            for entry in registry.status(model_ids, cached=True):
+                model_id = entry["id"]
+                if entry["ready"]:
+                    if all_missing:
+                        continue
+                    state = _model_download_state("succeeded", percent=100.0)
+                elif entry["auto_downloadable"]:
+                    state = _model_download_state("queued", file_count=len(entry["download_urls"]))
+                    queued.append(model_id)
+                else:
+                    files = "、".join(entry["required_files"])
+                    hint = f"请从官方链接 {entry['manual_url']} 下载 {files}，然后使用「本地导入」完成校验安装。"
+                    state = _model_download_state("manual_required", manual_hint=hint,
+                                                  error=entry["manual_note"] or "此模型需要手动下载。")
+                self._model_download_states[registry.root, model_id] = state
+            if queued:
+                cancel = Event()
+                thread = Thread(target=self._download_models, args=(registry, queued, cancel),
+                                daemon=True, name="ecoloc-model-download")
+                self._model_cancel_event = cancel
+                try:
+                    thread.start()
+                except RuntimeError as exc:
+                    self._model_cancel_event = None
+                    for model_id in queued:
+                        self._model_download_states[registry.root, model_id].update(
+                            state="failed", error=f"无法启动模型下载：{exc}", manual_hint=MODEL_MANUAL_FALLBACK)
+                    raise
+                self._model_download_thread = thread
+        return self.list_models()
+
+    def _download_models(self, registry, model_ids, cancel):
+        def report(progress):
+            fields = progress.copy()
+            phase = fields.pop("phase")
+            with self._model_lock:
+                self._model_download_states[registry.root, model_id].update(fields, state=phase)
+
+        try:
+            for index, model_id in enumerate(model_ids):
+                with self._model_lock:
+                    self._model_active_id = model_id
+                    state = self._model_download_states[registry.root, model_id]
+                    state.update(state="downloading")
+                try:
+                    registry.download_model(model_id, progress_callback=report, cancel_event=cancel,
+                                            opener=self._model_opener)
+                except ModelDownloadCancelled:
+                    with self._model_lock:
+                        for pending in model_ids[index:]:
+                            self._model_download_states[registry.root, pending].update(state="cancelled")
+                    break
+                except Exception as exc:
+                    with self._model_lock:
+                        state.update(state="failed", error=str(exc) or type(exc).__name__,
+                                     manual_hint=MODEL_MANUAL_FALLBACK)
+                else:
+                    with self._model_lock:
+                        state.update(state="succeeded", percent=100.0)
+        finally:
+            with self._model_lock:
+                self._model_active_id = None
+                self._model_cancel_event = None
+
+    def cancel_model_download(self) -> dict:
+        """Request cancellation and return the latest available model states."""
+        with self._model_lock:
+            if self._model_cancel_event is not None:
+                self._model_cancel_event.set()
+        return self.list_models()
+
+    def import_local_model(self, model_id: str, source_path: str) -> dict:
+        """Verify and install a local file, directory or registered archive."""
+        if not isinstance(model_id, str) or model_id not in MODELS:
+            raise ValueError(f"未知模型：{model_id}")
+        if not isinstance(source_path, str):
+            raise ValueError("请输入本地模型文件或目录路径。")
+        source_path = source_path.strip()
+        if len(source_path) >= 2 and source_path[0] in {'"', "'"} and source_path[-1] == source_path[0]:
+            source_path = source_path[1:-1]
+        if not source_path.strip():
+            raise ValueError("请输入本地模型文件或目录路径。")
+
+        registry = ModelRegistry(self._runtime_config().models_dir)
+        key = (registry.root, model_id)
+        with self._model_lock:
+            state = self._model_download_states.get(key, {})
+            if key in self._model_local_imports or state.get("state") in {"queued", "downloading", "verifying"}:
+                raise ValueError("此模型已有下载或导入任务，请等待任务结束后再导入。")
+            self._model_local_imports.add(key)
+        try:
+            source = local_path(Path(source_path).expanduser().absolute())
+            registry.import_model(model_id, source)
+        except FileNotFoundError as exc:
+            raise ValueError(f"本地模型路径不存在或缺少必需文件：{exc}") from exc
+        except (OSError, ValueError, RuntimeError, BadZipFile, KeyError) as exc:
+            raise ValueError(f"本地模型导入失败，请核对路径、必需文件及其 SHA-256：{exc}") from exc
+        else:
+            with self._model_lock:
+                self._model_download_states[key] = _model_download_state("succeeded", percent=100.0)
+        finally:
+            with self._model_lock:
+                self._model_local_imports.remove(key)
+        return {"models": self.list_models(refresh=True), "capabilities": self.capabilities()}
 
     def capabilities(self):
         clear = getattr(self.runner, "clear_probe_cache", None)
@@ -1336,6 +1504,12 @@ class PipelineService:
         with self._condition:
             self._closing.set()
             self._condition.notify_all()
+        with self._model_lock:
+            if self._model_cancel_event is not None:
+                self._model_cancel_event.set()
+            download = self._model_download_thread
+        if download is not None:
+            download.join()
         self._worker.join()
         self._store.close()
 

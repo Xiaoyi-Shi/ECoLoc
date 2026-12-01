@@ -2709,6 +2709,190 @@ body.is-splitting-row .scene-stage {
   gap: 12px;
   flex-wrap: wrap;
 }
+#guided-models-btn.is-attention {
+  border-color: #7c5b29;
+  background: #241b0f;
+  color: var(--amber);
+}
+#guided-models-btn.is-downloading {
+  border-color: #276959;
+  background: #102a24;
+  color: var(--mint);
+}
+.model-manager-panel {
+  display: grid;
+  gap: 10px;
+  margin-top: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.model-manager-heading {
+  display: grid;
+  gap: 3px;
+}
+.model-manager-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.model-manual-alert {
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #7c5b29;
+  background: #23190d;
+  color: #f6d39c;
+  font-size: 12px;
+  line-height: 1.5;
+  display: grid;
+  gap: 4px;
+}
+.model-manual-alert strong {
+  color: var(--amber);
+}
+.model-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+  gap: 10px;
+}
+.model-card {
+  display: grid;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--panel);
+  font-size: 12px;
+  align-content: start;
+}
+.model-card.is-ready {
+  border-color: #27584a;
+}
+.model-card.is-active {
+  border-color: #2f7d68;
+  background: #0e1e1c;
+}
+.model-card.is-failed {
+  border-color: #7c3834;
+  background: #1e1213;
+}
+.model-card.is-manual {
+  border-color: #7c5b29;
+  background: #1d170f;
+}
+.model-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.model-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.model-card-title strong {
+  font-size: 13px;
+}
+.model-id-tag {
+  font-size: 11px;
+  color: var(--muted);
+}
+.model-card-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.model-progress-box {
+  display: grid;
+  gap: 4px;
+}
+.model-progress-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11px;
+  color: #bfe6dc;
+}
+.model-progress-track {
+  height: 6px;
+  border-radius: 99px;
+  background: #0c171e;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.model-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #27a685, var(--mint));
+  transition: width 0.25s ease;
+}
+.model-progress-fill.is-indeterminate {
+  width: 42% !important;
+  animation: model-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes model-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(260%); }
+}
+.model-alert-box {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #6b4c24;
+  background: #1a140c;
+  color: #f4d6a8;
+  font-size: 11.5px;
+  line-height: 1.48;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.model-card.is-failed .model-alert-box {
+  border-color: #6f3532;
+  background: #221314;
+  color: #f5b9b4;
+}
+.model-alert-files {
+  color: var(--muted);
+  font-size: 11px;
+}
+.model-alert-link {
+  color: #8cc5ff;
+  text-decoration: underline;
+  font-weight: 600;
+}
+.model-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.model-mini-btn,
+.model-mini-link {
+  padding: 3px 9px !important;
+  font-size: 11.5px !important;
+  line-height: 1.35;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+}
+.model-import-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+.model-import-row input {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11.5px;
+  padding: 4px 8px;
+}
 .guided-fields-grid {
   display: grid;
   grid-template-columns: minmax(0, 2.2fr) minmax(200px, 1fr);
