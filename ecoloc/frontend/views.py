@@ -641,7 +641,7 @@ def build_ui(wb):
             "})();"
             "(() => {"
             "  const KEY_TOP = 'ecoloc_left_top_ratio';"
-            "  const KEY_COL = 'ecoloc_left_col_pct';"
+            "  const KEY_COL = 'ecoloc_side_col_pct';"
             "  let splitDrag = null;"
             "  let resizeRaf = null;"
             "  const scheduleResize = () => {"
@@ -660,8 +660,8 @@ def build_ui(wb):
             "      }"
             "      const savedCol = parseFloat(localStorage.getItem(KEY_COL) || '');"
             "      const views = document.getElementById('workbench-views');"
-            "      if (views && Number.isFinite(savedCol) && savedCol >= 15 && savedCol <= 55) {"
-            "        views.style.setProperty('--left-col-pct', savedCol.toFixed(2) + '%');"
+            "      if (views && Number.isFinite(savedCol) && savedCol >= 16 && savedCol <= 55) {"
+            "        views.style.setProperty('--side-col-pct', savedCol.toFixed(2) + '%');"
             "      }"
             "    } catch (_) {}"
             "  };"
@@ -698,11 +698,11 @@ def build_ui(wb):
             "      try { localStorage.setItem(KEY_TOP, pct.toFixed(2)); } catch (_) {}"
             "    } else {"
             "      if (!(rect.width > 10)) return;"
-            "      const minPct = Math.max(15, (250 / rect.width) * 100);"
-            "      const maxPct = Math.min(55, ((rect.width - 380) / rect.width) * 100);"
-            "      const raw = ((e.clientX - rect.left) / rect.width) * 100;"
+            "      const minPct = Math.max(16, (268 / rect.width) * 100);"
+            "      const maxPct = Math.min(55, ((rect.width - 390) / rect.width) * 100);"
+            "      const raw = ((rect.right - e.clientX) / rect.width) * 100;"
             "      const pct = Math.min(Math.max(minPct, maxPct), Math.max(minPct, raw));"
-            "      splitDrag.target.style.setProperty('--left-col-pct', pct.toFixed(2) + '%');"
+            "      splitDrag.target.style.setProperty('--side-col-pct', pct.toFixed(2) + '%');"
             "      try { localStorage.setItem(KEY_COL, pct.toFixed(2)); } catch (_) {}"
             "      scheduleResize();"
             "    }"
@@ -723,7 +723,7 @@ def build_ui(wb):
             "      try { localStorage.removeItem(KEY_TOP); } catch (_) {}"
             "    } else {"
             "      const views = document.getElementById('workbench-views');"
-            "      if (views) views.style.removeProperty('--left-col-pct');"
+            "      if (views) views.style.removeProperty('--side-col-pct');"
             "      try { localStorage.removeItem(KEY_COL); } catch (_) {}"
             "      scheduleResize();"
             "    }"
@@ -784,31 +784,13 @@ def build_ui(wb):
                 html.Span("{{ mode_banner }}")
                 html.Button("退出当前模式", type="button", classes="quiet mode-exit", click=wb.exit_active_mode)
             with html.Div(classes="views", id="workbench-views"):
-                with html.Div(classes="left-column", id="left-column"):
-                    build_array_panel(wb)
-                    html.Div(
-                        id="left-height-splitter",
-                        classes="pane-splitter splitter-horizontal",
-                        role="separator",
-                        tabindex="0",
-                        title="拖动调整「ECoG 电极放置与管理」与「触点详情」高度比例（双击恢复默认）",
-                        raw_attrs=[
-                            'aria-orientation="horizontal"',
-                            'aria-label="调整左侧上下栏高度比例"',
-                            '@pointerdown="window.__ecolocSplitterDown($event, \'row\')"',
-                            '@pointermove="window.__ecolocSplitterMove($event)"',
-                            '@pointerup="window.__ecolocSplitterUp($event)"',
-                            '@pointercancel="window.__ecolocSplitterUp($event)"',
-                            '@dblclick="window.__ecolocSplitterReset(\'row\')"',
-                        ],
-                    )
-                    build_left_panel(wb)
+                build_scene_panel(wb)
                 html.Div(
                     id="views-width-splitter",
                     classes="pane-splitter splitter-vertical",
                     role="separator",
                     tabindex="0",
-                    title="拖动调整左侧栏与「三维皮层与包络面」宽度比例（双击恢复默认）",
+                    title="拖动调整「三维皮层与包络面」与右侧控制栏宽度比例（双击恢复默认）",
                     raw_attrs=[
                         'aria-orientation="vertical"',
                         'aria-label="调整左右工作区宽度比例"',
@@ -819,7 +801,25 @@ def build_ui(wb):
                         '@dblclick="window.__ecolocSplitterReset(\'col\')"',
                     ],
                 )
-                build_scene_panel(wb)
+                with html.Div(classes="left-column", id="left-column"):
+                    build_scene_param_toolbar(wb)
+                    html.Div(
+                        id="left-height-splitter",
+                        classes="pane-splitter splitter-horizontal",
+                        role="separator",
+                        tabindex="0",
+                        title="拖动调整右上「三维显示参数」与右下「电极放置 / 触点详情」高度比例（双击恢复默认）",
+                        raw_attrs=[
+                            'aria-orientation="horizontal"',
+                            'aria-label="调整右侧上下栏高度比例"',
+                            '@pointerdown="window.__ecolocSplitterDown($event, \'row\')"',
+                            '@pointermove="window.__ecolocSplitterMove($event)"',
+                            '@pointerup="window.__ecolocSplitterUp($event)"',
+                            '@pointercancel="window.__ecolocSplitterUp($event)"',
+                            '@dblclick="window.__ecolocSplitterReset(\'row\')"',
+                        ],
+                    )
+                    build_left_panel(wb)
             with html.Footer(classes="statusbar"):
                 with html.Div(classes="status", id="status", role="status",
                               v_bind_class=("message_kind",)):
@@ -871,18 +871,12 @@ def build_placement_controls(wb):
 
 
 def build_array_panel(wb):
-    with html.Section(
-        classes="panel left-array-panel",
+    with html.Div(
+        classes="left-array-pane",
         id="template-panel",
+        v_show=("left_tab === 'arrays'",),
         raw_attrs=['aria-label="新建网格或条带"'],
     ):
-        with html.Div(classes="panel-head left-array-head"):
-            html.H2("ECoG 电极放置与管理")
-            html.Span(
-                "{{ electrode_arrays.length ? (electrode_arrays.length + ' 块电极') : placement_note }}",
-                classes="left-progress mono",
-                v_if=("electrode_arrays.length || placement_note",),
-            )
         with html.Div(classes="left-array-body"):
             with html.Div(classes="array-preset-row"):
                 with html.Label(classes="compact-field array-preset-field"):
@@ -1020,16 +1014,22 @@ def build_array_panel(wb):
 
 
 def build_left_panel(wb):
-    with html.Section(classes="panel left-panel inspector", raw_attrs=['aria-label="触点详情"']):
+    with html.Section(classes="panel left-panel inspector", id="left-bottom-panel", raw_attrs=['aria-label="触点详情"']):
         with html.Div(classes="panel-head left-panel-head"):
-            if wb.case.photos:
-                with html.Div(classes="left-tabs", role="tablist", raw_attrs=['aria-label="左侧工作台视图"']):
-                    html.Button(
-                        "触点", id="left-tab-contacts", type="button", role="tab", classes="left-tab",
-                        v_bind_class=("left_tab === 'contacts' ? 'active' : ''",),
-                        raw_attrs=[':aria-selected="left_tab === \'contacts\'"'],
-                        click=(wb.set_left_tab, "['contacts']"),
-                    )
+            with html.Div(classes="left-tabs", role="tablist", raw_attrs=['aria-label="电极放置与触点视图"']):
+                html.Button(
+                    "电极放置", id="left-tab-arrays", type="button", role="tab", classes="left-tab",
+                    v_bind_class=("left_tab === 'arrays' ? 'active' : ''",),
+                    raw_attrs=[':aria-selected="left_tab === \'arrays\'"'],
+                    click=(wb.set_left_tab, "['arrays']"),
+                )
+                html.Button(
+                    "触点详情", id="left-tab-contacts", type="button", role="tab", classes="left-tab",
+                    v_bind_class=("left_tab === 'contacts' ? 'active' : ''",),
+                    raw_attrs=[':aria-selected="left_tab === \'contacts\'"'],
+                    click=(wb.set_left_tab, "['contacts']"),
+                )
+                if wb.case.photos:
                     html.Button(
                         "术野照片", id="left-tab-photo", type="button", role="tab", classes="left-tab",
                         v_if=("photos.length",),
@@ -1037,13 +1037,14 @@ def build_left_panel(wb):
                         raw_attrs=[':aria-selected="left_tab === \'photo\'"'],
                         click=(wb.set_left_tab, "['photo']"),
                     )
-            else:
-                html.H2("触点详情")
             html.Span(
-                "{{ contact_grid_cols ? (contact_grid_rows + ' × ' + contact_grid_cols + ' 阵列') "
-                ": ('共 ' + contacts.length + ' 触点') }}",
+                "{{ left_tab === 'arrays' "
+                "? (electrode_arrays.length ? (electrode_arrays.length + ' 块电极') : placement_note) "
+                ": (contact_grid_cols ? (contact_grid_rows + ' × ' + contact_grid_cols + ' 阵列') "
+                ": ('共 ' + contacts.length + ' 触点')) }}",
                 classes="left-progress mono",
             )
+        build_array_panel(wb)
         build_inspector(wb)
         if wb.case.photos:
             build_photo_panel(wb)
@@ -1122,7 +1123,6 @@ def build_scene_panel(wb):
                 ):
                     html.Span(classes="pill-dot", raw_attrs=['aria-hidden="true"'])
                     html.Span("{{ scene_mode_label }}")
-        build_scene_param_toolbar(wb)
         with html.Div(
             classes="stage scene-stage", id="scene-stage", tabindex="0",
             style=("{ aspectRatio: overlay ? photo_aspect : '4/3' }",),
@@ -1253,529 +1253,578 @@ def build_scene_param_toolbar(wb):
             "has_vascular_3d || has_vascular_search || vascular_methods.length || vascular_loaded"
         ] if has_vascular else []),
     ])
-    with html.Div(
-        classes="scene-param-bar",
+    with html.Section(
+        classes="panel left-scene-panel",
         id="scene-param-bar",
         role="region",
         v_if=(visibility_expr,),
         raw_attrs=['aria-label="三维场景参数工具栏"'],
     ):
-        with html.Div(classes="scene-param-row"):
-            with html.Details(
-                classes="scene-drawer scene-param-group layers",
+        with html.Div(classes="panel-head left-scene-head"):
+            with html.Div(
+                classes="left-tabs scene-param-tabs",
+                role="tablist",
+                raw_attrs=['aria-label="三维显示参数标签"'],
+            ):
+                html.Button(
+                    "图层显示",
+                    id="scene-tab-layers",
+                    type="button",
+                    role="tab",
+                    classes="left-tab",
+                    v_if=("layers.length",),
+                    v_bind_class=("scene_param_tab === 'layers' ? 'active' : ''",),
+                    raw_attrs=[':aria-selected="scene_param_tab === \'layers\'"'],
+                    click=(wb.set_scene_param_tab, "['layers']"),
+                )
+                if has_cortical:
+                    html.Button(
+                        "皮层脑区",
+                        id="scene-tab-parcellation",
+                        type="button",
+                        role="tab",
+                        classes="left-tab",
+                        v_if=("has_cortical_layers",),
+                        v_bind_class=("scene_param_tab === 'parcellation' ? 'active' : ''",),
+                        raw_attrs=[':aria-selected="scene_param_tab === \'parcellation\'"'],
+                        click=(wb.set_scene_param_tab, "['parcellation']"),
+                    )
+                if has_envelope:
+                    html.Button(
+                        "包络面",
+                        id="scene-tab-envelope",
+                        type="button",
+                        role="tab",
+                        classes="left-tab",
+                        v_bind_class=("scene_param_tab === 'envelope' ? 'active' : ''",),
+                        raw_attrs=[':aria-selected="scene_param_tab === \'envelope\'"'],
+                        click=(wb.set_scene_param_tab, "['envelope']"),
+                    )
+                if wb.has_t1_3d:
+                    html.Button(
+                        "三维 T1",
+                        id="scene-tab-t1",
+                        type="button",
+                        role="tab",
+                        classes="left-tab",
+                        v_bind_class=("scene_param_tab === 't1' ? 'active' : ''",),
+                        raw_attrs=[':aria-selected="scene_param_tab === \'t1\'"'],
+                        click=(wb.set_scene_param_tab, "['t1']"),
+                    )
+                if has_vascular:
+                    html.Button(
+                        "三维血管",
+                        id="scene-tab-vascular",
+                        type="button",
+                        role="tab",
+                        classes="left-tab",
+                        v_if=("has_vascular_3d || has_vascular_search || vascular_methods.length || vascular_loaded",),
+                        v_bind_class=("scene_param_tab === 'vascular' ? 'active' : ''",),
+                        raw_attrs=[':aria-selected="scene_param_tab === \'vascular\'"'],
+                        click=(wb.set_scene_param_tab, "['vascular']"),
+                    )
+        with html.Div(classes="left-scene-body"):
+            with html.Div(
+                classes="scene-tab-pane layers",
                 id="layers-disclosure",
                 v_if=("layers.length",),
-                raw_attrs=['name="scene-param-group"'],
+                v_show=("scene_param_tab === 'layers'",),
             ):
-                with html.Summary(
-                    classes="scene-drawer-summary",
-                    id="layers-summary",
-                    title="图层与表面显示",
-                ):
-                    html.Span("图层显示", classes="drawer-title")
-                    with html.Span(classes="drawer-meta"):
-                        html.Span(
-                            "{{ layers_summary }}",
-                            classes="drawer-badge mono",
-                            v_bind_class=("placement_surface_label ? 'is-active' : 'is-warn'",),
-                        )
-                with html.Div(classes="scene-drawer-body"):
-                    with html.Div(classes="layer-chips", role="group", raw_attrs=['aria-label="三维图层控制"']):
-                        with html.Div(
-                            v_for="layer in layers",
-                            key=("layer.id",),
-                            classes="layer-chip",
-                            v_bind_class=(
-                                "[layer.visible ? '' : 'is-hidden-layer', "
-                                "layer.id === placement_surface_id ? 'is-placement-target' : '', "
-                                "layer.slot || '']",
-                            ),
-                        ):
-                            with html.Div(classes="layer-chip-main"):
-                                with html.Label(classes="layer-toggle"):
-                                    html.Input(
-                                        type="checkbox",
-                                        checked=("layer.visible",),
-                                        change=(wb.toggle_layer, "[layer.id, $event.target.checked]"),
-                                    )
-                                    html.Span("{{ layer.label }}", classes="layer-name")
-                                html.Span(
-                                    "贴合",
-                                    classes="layer-target-pill",
-                                    v_if=("layer.id === placement_surface_id",),
-                                    title="当前三维点击与阵列贴合目标表面",
-                                )
-                            with html.Div(classes="layer-chip-controls"):
-                                html.Input(
-                                    type="color",
-                                    classes="layer-swatch",
-                                    value=("layer.color",),
-                                    title="点击修改图层颜色",
-                                    raw_attrs=[':aria-label="layer.label + \' 颜色\'"'],
-                                    input=(wb.change_layer_color, "[layer.id, $event.target.value]"),
-                                )
-                                html.Button(
-                                    "线框",
-                                    type="button",
-                                    classes="wire-btn",
-                                    v_if=("!layer.is_volume",),
-                                    v_bind_class=("layer.wireframe ? 'active' : ''",),
-                                    title="切换线框/实心显示",
-                                    raw_attrs=[':aria-pressed="Boolean(layer.wireframe)"'],
-                                    click=(wb.toggle_layer_wireframe, "[layer.id]"),
-                                )
-                                html.Span(
-                                    "连续",
-                                    classes="layer-mode-pill",
-                                    v_else=True,
-                                    title="当前为三维连续体渲染模式",
-                                )
-                                html.Input(
-                                    type="range",
-                                    min=0,
-                                    max=1,
-                                    step=.05,
-                                    value=("layer.opacity",),
-                                    title="图层不透明度",
-                                    raw_attrs=[':aria-label="layer.label + \' 不透明度\'"'],
-                                    input=(wb.change_layer_opacity, "[layer.id, $event.target.value]"),
-                                )
-                                html.Span("{{ Math.round(layer.opacity * 100) }}%", classes="layer-opacity mono")
-            if has_cortical:
-                with html.Details(
-                    classes="scene-drawer scene-param-group parcellation-drawer",
-                    id="parcellation-disclosure",
-                    v_if=("has_cortical_layers",),
-                    raw_attrs=['name="scene-param-group"'],
-                ):
-                    with html.Summary(classes="scene-drawer-summary", title="FreeSurfer 皮层脑区分区与图例"):
-                        html.Span("皮层脑区", classes="drawer-title")
-                        with html.Span(classes="drawer-meta"):
-                            html.Span(
-                                "{{ !parcellation_available ? '未载入 .annot' : "
-                                "(parcellation_enabled ? (parcellation_highlight || parcellation_atlas || '已着色') : '已关闭') }}",
-                                classes="drawer-badge mono",
-                                v_bind_class=(
-                                    "parcellation_available && parcellation_enabled ? 'is-active' : ''",
-                                ),
-                            )
-                    with html.Div(classes="scene-drawer-body parcellation-bar"):
-                        with html.Div(classes="parcellation-controls-row"):
-                            with html.Label(classes="toggle-chip", title="开启或关闭三维皮层脑区分区着色"):
+                with html.Div(classes="scene-tab-meta", id="layers-summary"):
+                    html.Span("三维图层与透明度", classes="field-label")
+                    html.Span(
+                        "{{ layers_summary }}",
+                        classes="drawer-badge mono",
+                        v_bind_class=("placement_surface_label ? 'is-active' : 'is-warn'",),
+                    )
+                with html.Div(classes="layer-chips", role="group", raw_attrs=['aria-label="三维图层控制"']):
+                    with html.Div(
+                        v_for="layer in layers",
+                        key=("layer.id",),
+                        classes="layer-chip",
+                        v_bind_class=(
+                            "[layer.visible ? '' : 'is-hidden-layer', "
+                            "layer.id === placement_surface_id ? 'is-placement-target' : '', "
+                            "layer.slot || '']",
+                        ),
+                    ):
+                        with html.Div(classes="layer-chip-main"):
+                            with html.Label(classes="layer-toggle"):
                                 html.Input(
                                     type="checkbox",
-                                    id="parcellation-toggle",
-                                    checked=("parcellation_enabled",),
-                                    disabled=("!parcellation_available",),
-                                    change=(wb.toggle_parcellation, "[$event.target.checked]"),
+                                    checked=("layer.visible",),
+                                    change=(wb.toggle_layer, "[layer.id, $event.target.checked]"),
                                 )
-                                html.Span("脑区着色")
-                            with html.Label(classes="compact-field", v_if=("parcellation_atlases.length",)):
-                                html.Span("图谱")
-                                with html.Select(
-                                    id="parcellation-atlas-select",
-                                    v_model=("parcellation_atlas", ""),
-                                    change=(wb.select_parcellation_atlas, "[$event.target.value]"),
-                                ):
-                                    html.Option(
-                                        "{{ atlas.label }}",
-                                        v_for="atlas in parcellation_atlases",
-                                        key=("atlas.id",),
-                                        value=("atlas.id",),
-                                    )
-                            with html.Label(classes="compact-field", v_if=("parcellation_available",)):
-                                html.Span("配色")
-                                with html.Select(
-                                    id="parcellation-palette-select",
-                                    v_model=("parcellation_palette", "muted"),
-                                    change=(wb.select_parcellation_palette, "[$event.target.value]"),
-                                ):
-                                    html.Option("柔和解剖配色", value="muted")
-                                    html.Option("FreeSurfer 原色", value="vivid")
-                            html.Button(
-                                "清除高亮",
-                                id="parcellation-clear-highlight",
-                                type="button",
-                                classes="quiet",
-                                v_if=("parcellation_highlight",),
-                                click=(wb.toggle_parcellation_highlight, "['']"),
+                                html.Span("{{ layer.label }}", classes="layer-name")
+                            html.Span(
+                                "贴合",
+                                classes="layer-target-pill",
+                                v_if=("layer.id === placement_surface_id",),
+                                title="当前三维点击与阵列贴合目标表面",
                             )
-                        with html.Div(classes="parcellation-import-row"):
-                            with html.Label(classes="compact-field"):
-                                html.Span("目标皮层")
-                                with html.Select(
-                                    id="parcellation-import-layer",
-                                    v_model=("parcellation_import_layer", ""),
-                                ):
-                                    html.Option(
-                                        "{{ item.label }}",
-                                        v_for="item in parcellation_layer_options",
-                                        key=("item.id",),
-                                        value=("item.id",),
-                                    )
+                        with html.Div(classes="layer-chip-controls"):
                             html.Input(
-                                type="text",
-                                id="parcellation-import-path",
-                                classes="parcellation-path-input mono",
-                                v_model=("parcellation_import_path", ""),
-                                placeholder="输入 FreeSurfer .annot 路径（如 lh.aparc.annot）",
+                                type="color",
+                                classes="layer-swatch",
+                                value=("layer.color",),
+                                title="点击修改图层颜色",
+                                raw_attrs=[':aria-label="layer.label + \' 颜色\'"'],
+                                input=(wb.change_layer_color, "[layer.id, $event.target.value]"),
                             )
                             html.Button(
-                                "载入 .annot",
-                                id="parcellation-import-btn",
+                                "线框",
                                 type="button",
-                                classes="quiet",
-                                click=(wb.import_surface_annot, "[parcellation_import_layer, parcellation_import_path]"),
+                                classes="wire-btn",
+                                v_if=("!layer.is_volume",),
+                                v_bind_class=("layer.wireframe ? 'active' : ''",),
+                                title="切换线框/实心显示",
+                                raw_attrs=[':aria-pressed="Boolean(layer.wireframe)"'],
+                                click=(wb.toggle_layer_wireframe, "[layer.id]"),
                             )
-                        with html.Div(classes="parcellation-legend-section", v_if=("parcellation_legend.length",)):
-                            with html.Div(classes="parcellation-legend-head"):
-                                html.Input(
-                                    type="search",
-                                    id="parcellation-filter-input",
-                                    classes="parcellation-filter-input",
-                                    v_model=("parcellation_filter", ""),
-                                    placeholder="筛选脑区名称（如 precentral）…",
-                                )
-                                html.Span(
-                                    "{{ parcellation_legend.length }} 个脑区 · 点击高亮",
-                                    classes="field-label mono",
-                                )
-                            with html.Div(
-                                classes="parcellation-legend-grid",
-                                id="parcellation-legend-grid",
-                                role="group",
-                                raw_attrs=['aria-label="皮层脑区图例"'],
+                            html.Span(
+                                "连续",
+                                classes="layer-mode-pill",
+                                v_else=True,
+                                title="当前为三维连续体渲染模式",
+                            )
+                            html.Input(
+                                type="range",
+                                min=0,
+                                max=1,
+                                step=.05,
+                                value=("layer.opacity",),
+                                title="图层不透明度",
+                                raw_attrs=[':aria-label="layer.label + \' 不透明度\'"'],
+                                input=(wb.change_layer_opacity, "[layer.id, $event.target.value]"),
+                            )
+                            html.Span("{{ Math.round(layer.opacity * 100) }}%", classes="layer-opacity mono")
+            if has_cortical:
+                with html.Div(
+                    classes="scene-tab-pane parcellation-bar",
+                    id="parcellation-disclosure",
+                    v_if=("has_cortical_layers",),
+                    v_show=("scene_param_tab === 'parcellation'",),
+                ):
+                    with html.Div(classes="scene-tab-meta"):
+                        html.Span("FreeSurfer 皮层脑区分区", classes="field-label")
+                        html.Span(
+                            "{{ !parcellation_available ? '未载入 .annot' : "
+                            "(parcellation_enabled ? (parcellation_highlight || parcellation_atlas || '已着色') : '已关闭') }}",
+                            classes="drawer-badge mono",
+                            v_bind_class=(
+                                "parcellation_available && parcellation_enabled ? 'is-active' : ''",
+                            ),
+                        )
+                    with html.Div(classes="parcellation-controls-row"):
+                        with html.Label(classes="toggle-chip", title="开启或关闭三维皮层脑区分区着色"):
+                            html.Input(
+                                type="checkbox",
+                                id="parcellation-toggle",
+                                checked=("parcellation_enabled",),
+                                disabled=("!parcellation_available",),
+                                change=(wb.toggle_parcellation, "[$event.target.checked]"),
+                            )
+                            html.Span("脑区着色")
+                        with html.Label(classes="compact-field", v_if=("parcellation_atlases.length",)):
+                            html.Span("图谱")
+                            with html.Select(
+                                id="parcellation-atlas-select",
+                                v_model=("parcellation_atlas", ""),
+                                change=(wb.select_parcellation_atlas, "[$event.target.value]"),
                             ):
-                                with html.Button(
-                                    type="button",
-                                    classes="parcellation-chip",
-                                    v_for="reg in parcellation_legend.filter(r => !parcellation_filter || r.name.toLowerCase().includes(parcellation_filter.toLowerCase()))",
-                                    key=("reg.name",),
-                                    v_bind_class=("parcellation_highlight === reg.name ? 'active' : ''",),
-                                    title=("reg.name + ' (' + (reg.hemispheres.join('/') || 'cortex') + ')'",),
-                                    click=(wb.toggle_parcellation_highlight, "[reg.name]"),
-                                ):
-                                    html.Span(
-                                        classes="parcellation-swatch",
-                                        style=("{ backgroundColor: reg.color }",),
-                                    )
-                                    html.Span("{{ reg.name }}", classes="parcellation-chip-name mono")
+                                html.Option(
+                                    "{{ atlas.label }}",
+                                    v_for="atlas in parcellation_atlases",
+                                    key=("atlas.id",),
+                                    value=("atlas.id",),
+                                )
+                        with html.Label(classes="compact-field", v_if=("parcellation_available",)):
+                            html.Span("配色")
+                            with html.Select(
+                                id="parcellation-palette-select",
+                                v_model=("parcellation_palette", "muted"),
+                                change=(wb.select_parcellation_palette, "[$event.target.value]"),
+                            ):
+                                html.Option("柔和解剖配色", value="muted")
+                                html.Option("FreeSurfer 原色", value="vivid")
+                        html.Button(
+                            "清除高亮",
+                            id="parcellation-clear-highlight",
+                            type="button",
+                            classes="quiet",
+                            v_if=("parcellation_highlight",),
+                            click=(wb.toggle_parcellation_highlight, "['']"),
+                        )
+                    with html.Div(classes="parcellation-import-row"):
+                        with html.Label(classes="compact-field"):
+                            html.Span("目标皮层")
+                            with html.Select(
+                                id="parcellation-import-layer",
+                                v_model=("parcellation_import_layer", ""),
+                            ):
+                                html.Option(
+                                    "{{ item.label }}",
+                                    v_for="item in parcellation_layer_options",
+                                    key=("item.id",),
+                                    value=("item.id",),
+                                )
+                        html.Input(
+                            type="text",
+                            id="parcellation-import-path",
+                            classes="parcellation-path-input mono",
+                            v_model=("parcellation_import_path", ""),
+                            placeholder="输入 FreeSurfer .annot 路径（如 lh.aparc.annot）",
+                        )
+                        html.Button(
+                            "载入 .annot",
+                            id="parcellation-import-btn",
+                            type="button",
+                            classes="quiet",
+                            click=(wb.import_surface_annot, "[parcellation_import_layer, parcellation_import_path]"),
+                        )
+                    with html.Div(classes="parcellation-legend-section", v_if=("parcellation_legend.length",)):
+                        with html.Div(classes="parcellation-legend-head"):
+                            html.Input(
+                                type="search",
+                                id="parcellation-filter-input",
+                                classes="parcellation-filter-input",
+                                v_model=("parcellation_filter", ""),
+                                placeholder="筛选脑区名称（如 precentral）…",
+                            )
+                            html.Span(
+                                "{{ parcellation_legend.length }} 个脑区 · 点击高亮",
+                                classes="field-label mono",
+                            )
+                        with html.Div(
+                            classes="parcellation-legend-grid",
+                            id="parcellation-legend-grid",
+                            role="group",
+                            raw_attrs=['aria-label="皮层脑区图例"'],
+                        ):
+                            with html.Button(
+                                type="button",
+                                classes="parcellation-chip",
+                                v_for="reg in parcellation_legend.filter(r => !parcellation_filter || r.name.toLowerCase().includes(parcellation_filter.toLowerCase()))",
+                                key=("reg.name",),
+                                v_bind_class=("parcellation_highlight === reg.name ? 'active' : ''",),
+                                title=("reg.name + ' (' + (reg.hemispheres.join('/') || 'cortex') + ')'",),
+                                click=(wb.toggle_parcellation_highlight, "[reg.name]"),
+                            ):
+                                html.Span(
+                                    classes="parcellation-swatch",
+                                    style=("{ backgroundColor: reg.color }",),
+                                )
+                                html.Span("{{ reg.name }}", classes="parcellation-chip-name mono")
             if has_envelope:
                 envelope_disabled = (
                     "busy_envelope || adjusting_array || Boolean(template_message) "
                     "|| field_centre_mode || Boolean(landmark_mode)"
                 )
-                with html.Details(
-                    classes="scene-drawer scene-param-group envelope-drawer",
+                with html.Div(
+                    classes="scene-tab-pane envelope-bar",
                     id="envelope-disclosure",
-                    raw_attrs=['name="scene-param-group"'],
+                    v_show=("scene_param_tab === 'envelope'",),
                 ):
-                    with html.Summary(classes="scene-drawer-summary", title="包络面生成与贴合目标"):
-                        html.Span("包络面", classes="drawer-title")
-                        with html.Span(classes="drawer-meta"):
-                            html.Span(
-                                "{{ busy_envelope ? '试算中…' : (placement_surface_label || '缺少可见包络面') }}",
-                                classes="drawer-badge",
-                                v_bind_class=("placement_surface_label ? 'is-target' : 'is-warn'",),
-                                raw_attrs=[':title="placement_surface_label || \'缺少可见包络面\'"'],
-                            )
-                    with html.Div(classes="scene-drawer-body envelope-bar"):
-                        with html.Label():
-                            html.Span("闭运算 mm")
-                            html.Input(type="number", min=0, max=12, step=.5, v_model=("envelope_close", 3.),
-                                       disabled=(envelope_disabled,))
-                        with html.Label():
-                            html.Span("平滑 mm")
-                            html.Input(type="number", min=0, max=5, step=.25, v_model=("envelope_smooth", 1.),
-                                       disabled=(envelope_disabled,))
-                        if wb.has_tumor_placement:
-                            with html.Label(
-                                classes="toggle-chip",
-                                title="将脑掩膜与同网格肿瘤掩膜合并后做闭运算与平滑，修补肿瘤处皮层凹陷",
-                            ):
-                                html.Input(
-                                    type="checkbox", id="envelope-include-tumor",
-                                    v_model=("envelope_include_tumor", False),
-                                    disabled=(envelope_disabled,),
-                                )
-                                html.Span("合并肿瘤掩膜")
-                        html.Button(
-                            "试算包络面", id="build-envelope", type="button", classes="quiet",
-                            click=(wb.build_envelope, "[envelope_close, envelope_smooth, envelope_include_tumor]"),
-                            disabled=(envelope_disabled,),
+                    with html.Div(classes="scene-tab-meta"):
+                        html.Span("包络面生成与贴合目标", classes="field-label")
+                        html.Span(
+                            "{{ busy_envelope ? '试算中…' : (placement_surface_label || '缺少可见包络面') }}",
+                            classes="drawer-badge",
+                            v_bind_class=("placement_surface_label ? 'is-target' : 'is-warn'",),
+                            raw_attrs=[':title="placement_surface_label || \'缺少可见包络面\'"'],
                         )
-                        with html.Label(classes="compact-field", v_if=("envelope_options.length",)):
-                            html.Span("贴合目标")
-                            with html.Select(
-                                id="active-envelope-select",
-                                v_model=("active_envelope", ""),
-                                disabled=(envelope_disabled,),
-                                change=(wb.select_active_envelope, "[$event.target.value]"),
-                            ):
-                                html.Option("{{ automatic_envelope_label }}", value="")
-                                html.Option(
-                                    "{{ env.label }}", v_for="env in envelope_options",
-                                    key=("env.id",), value=("env.id",),
-                                )
-                        html.Button(
-                            "恢复自动", id="reset-active-envelope", type="button", classes="quiet",
-                            v_if=("active_envelope",),
-                            disabled=(envelope_disabled,),
-                            click=(wb.select_active_envelope, "['']"),
-                        )
-            if wb.has_t1_3d:
-                with html.Details(
-                    classes="scene-drawer scene-param-group t1-3d-drawer",
-                    id="t1-3d-disclosure",
-                    raw_attrs=['name="scene-param-group"'],
-                ):
-                    with html.Summary(classes="scene-drawer-summary", title="三维 T1 切面与表面模型"):
-                        html.Span("三维 T1", classes="drawer-title")
-                        with html.Span(classes="drawer-meta"):
-                            html.Span(
-                                "{{ t1_3d_busy ? '处理中…' : "
-                                "((t1_slice_0 || t1_slice_1 || t1_slice_2) ? "
-                                "(t1_surface_loaded ? '切面+模型' : '切面开启') : "
-                                "(t1_surface_loaded ? (t1_brain_only ? '脑表面' : '头部模型') : '未叠加')) }}",
-                                classes="drawer-badge mono",
-                                v_bind_class=(
-                                    "(t1_slice_0 || t1_slice_1 || t1_slice_2 || t1_surface_loaded) ? 'is-active' : ''",
-                                ),
-                            )
-                    with html.Div(classes="scene-drawer-body t1-3d-bar"):
-                        with html.Div(classes="t1-3d-actions"):
-                            html.Button(
-                                "{{ (t1_slice_0 || t1_slice_1 || t1_slice_2) ? '隐藏三维 T1 切面' : '显示三维 T1 切面' }}",
-                                id="toggle-t1-slices", type="button", classes="quiet",
-                                disabled=("t1_3d_busy",), click=wb.toggle_all_t1_slices,
-                            )
-                            html.Button(
-                                "{{ t1_surface_loaded ? '✓ 已叠加 T1 3D 模型' : '叠加 T1 3D 模型' }}",
-                                id="load-t1-surface", type="button", classes="quiet",
-                                disabled=("t1_3d_busy || t1_surface_loaded",), click=wb.load_t1_3d_surface,
-                            )
-                            html.Button(
-                                "{{ t1_brain_only ? '显示完整头部' : '仅显示脑表面' }}",
-                                id="toggle-t1-brain-surface", type="button", classes="quiet",
-                                v_if=("t1_surface_loaded",),
-                                disabled=("t1_3d_busy || !has_t1_brain",),
-                                title=(
-                                    "has_t1_brain ? (t1_brain_only ? '恢复显示完整 T1 头部表面' : '利用脑掩膜仅显示去颅骨脑表面') "
-                                    ": '当前病例缺少已配准的脑掩膜，无法仅显示脑表面'",
-                                ),
-                                raw_attrs=[':aria-pressed="t1_brain_only"'],
-                                click=wb.toggle_t1_brain_surface,
-                            )
-                            with html.Label(classes="toggle-chip", title="切换已定位触点时自动移动三维 T1 切面"):
-                                html.Input(type="checkbox", checked=("t1_follow_contact",),
-                                           change=(wb.toggle_t1_follow_contact, "[$event.target.checked]"))
-                                html.Span("跟随触点")
-                            html.Button(
-                                "对齐当前触点", id="center-t1-slices", type="button", classes="quiet",
-                                v_if=("t1_slices_ready && (t1_slice_0 || t1_slice_1 || t1_slice_2)",),
-                                click=wb.center_t1_on_contact,
-                            )
-                        with html.Div(
-                            classes="t1-3d-sliders",
-                            v_if=("t1_slices_ready && (t1_slice_0 || t1_slice_1 || t1_slice_2)",),
+                    with html.Label():
+                        html.Span("闭运算 mm")
+                        html.Input(type="number", min=0, max=12, step=.5, v_model=("envelope_close", 3.),
+                                   disabled=(envelope_disabled,))
+                    with html.Label():
+                        html.Span("平滑 mm")
+                        html.Input(type="number", min=0, max=5, step=.25, v_model=("envelope_smooth", 1.),
+                                   disabled=(envelope_disabled,))
+                    if wb.has_tumor_placement:
+                        with html.Label(
+                            classes="toggle-chip",
+                            title="将脑掩膜与同网格肿瘤掩膜合并后做闭运算与平滑，修补肿瘤处皮层凹陷",
                         ):
-                            for axis, title in ((0, "矢状 X"), (1, "冠状 Y"), (2, "轴向 Z")):
-                                with html.Div(classes="t1-axis-control"):
-                                    with html.Label(classes="t1-axis-head"):
-                                        html.Input(
-                                            type="checkbox", checked=(f"t1_slice_{axis}",),
-                                            change=(wb.toggle_t1_slice, f"[{axis}, $event.target.checked]"),
-                                        )
-                                        html.Span(title)
-                                        html.Span(f"{{{{ t1_mm_{axis} }}}}", classes="mono t1-mm")
-                                    html.Input(
-                                        type="range", min=0, max=(f"t1_max_{axis}",), step=1,
-                                        value=(f"t1_idx_{axis}",),
-                                        disabled=(f"!t1_slice_{axis}",),
-                                        input=(wb.move_t1_slice, f"[{axis}, $event.target.value]"),
-                                    )
+                            html.Input(
+                                type="checkbox", id="envelope-include-tumor",
+                                v_model=("envelope_include_tumor", False),
+                                disabled=(envelope_disabled,),
+                            )
+                            html.Span("合并肿瘤掩膜")
+                    html.Button(
+                        "试算包络面", id="build-envelope", type="button", classes="quiet",
+                        click=(wb.build_envelope, "[envelope_close, envelope_smooth, envelope_include_tumor]"),
+                        disabled=(envelope_disabled,),
+                    )
+                    with html.Label(classes="compact-field", v_if=("envelope_options.length",)):
+                        html.Span("贴合目标")
+                        with html.Select(
+                            id="active-envelope-select",
+                            v_model=("active_envelope", ""),
+                            disabled=(envelope_disabled,),
+                            change=(wb.select_active_envelope, "[$event.target.value]"),
+                        ):
+                            html.Option("{{ automatic_envelope_label }}", value="")
+                            html.Option(
+                                "{{ env.label }}", v_for="env in envelope_options",
+                                key=("env.id",), value=("env.id",),
+                            )
+                    html.Button(
+                        "恢复自动", id="reset-active-envelope", type="button", classes="quiet",
+                        v_if=("active_envelope",),
+                        disabled=(envelope_disabled,),
+                        click=(wb.select_active_envelope, "['']"),
+                    )
+            if wb.has_t1_3d:
+                with html.Div(
+                    classes="scene-tab-pane t1-3d-bar",
+                    id="t1-3d-disclosure",
+                    v_show=("scene_param_tab === 't1'",),
+                ):
+                    with html.Div(classes="scene-tab-meta"):
+                        html.Span("三维 T1 切面与表面模型", classes="field-label")
+                        html.Span(
+                            "{{ t1_3d_busy ? '处理中…' : "
+                            "((t1_slice_0 || t1_slice_1 || t1_slice_2) ? "
+                            "(t1_surface_loaded ? '切面+模型' : '切面开启') : "
+                            "(t1_surface_loaded ? (t1_brain_only ? '脑表面' : '头部模型') : '未叠加')) }}",
+                            classes="drawer-badge mono",
+                            v_bind_class=(
+                                "(t1_slice_0 || t1_slice_1 || t1_slice_2 || t1_surface_loaded) ? 'is-active' : ''",
+                            ),
+                        )
+                    with html.Div(classes="t1-3d-actions"):
+                        html.Button(
+                            "{{ (t1_slice_0 || t1_slice_1 || t1_slice_2) ? '隐藏三维 T1 切面' : '显示三维 T1 切面' }}",
+                            id="toggle-t1-slices", type="button", classes="quiet",
+                            disabled=("t1_3d_busy",), click=wb.toggle_all_t1_slices,
+                        )
+                        html.Button(
+                            "{{ t1_surface_loaded ? '✓ 已叠加 T1 3D 模型' : '叠加 T1 3D 模型' }}",
+                            id="load-t1-surface", type="button", classes="quiet",
+                            disabled=("t1_3d_busy || t1_surface_loaded",), click=wb.load_t1_3d_surface,
+                        )
+                        html.Button(
+                            "{{ t1_brain_only ? '显示完整头部' : '仅显示脑表面' }}",
+                            id="toggle-t1-brain-surface", type="button", classes="quiet",
+                            v_if=("t1_surface_loaded",),
+                            disabled=("t1_3d_busy || !has_t1_brain",),
+                            title=(
+                                "has_t1_brain ? (t1_brain_only ? '恢复显示完整 T1 头部表面' : '利用脑掩膜仅显示去颅骨脑表面') "
+                                ": '当前病例缺少已配准的脑掩膜，无法仅显示脑表面'",
+                            ),
+                            raw_attrs=[':aria-pressed="t1_brain_only"'],
+                            click=wb.toggle_t1_brain_surface,
+                        )
+                        with html.Label(classes="toggle-chip", title="切换已定位触点时自动移动三维 T1 切面"):
+                            html.Input(type="checkbox", checked=("t1_follow_contact",),
+                                       change=(wb.toggle_t1_follow_contact, "[$event.target.checked]"))
+                            html.Span("跟随触点")
+                        html.Button(
+                            "对齐当前触点", id="center-t1-slices", type="button", classes="quiet",
+                            v_if=("t1_slices_ready && (t1_slice_0 || t1_slice_1 || t1_slice_2)",),
+                            click=wb.center_t1_on_contact,
+                        )
+                    with html.Div(
+                        classes="t1-3d-sliders",
+                        v_if=("t1_slices_ready && (t1_slice_0 || t1_slice_1 || t1_slice_2)",),
+                    ):
+                        for axis, title in ((0, "矢状 X"), (1, "冠状 Y"), (2, "轴向 Z")):
                             with html.Div(classes="t1-axis-control"):
                                 with html.Label(classes="t1-axis-head"):
-                                    html.Span("切面不透明度")
-                                    html.Span("{{ Math.round(t1_slice_opacity * 100) }}%", classes="mono t1-mm")
+                                    html.Input(
+                                        type="checkbox", checked=(f"t1_slice_{axis}",),
+                                        change=(wb.toggle_t1_slice, f"[{axis}, $event.target.checked]"),
+                                    )
+                                    html.Span(title)
+                                    html.Span(f"{{{{ t1_mm_{axis} }}}}", classes="mono t1-mm")
                                 html.Input(
-                                    type="range", min=.15, max=1, step=.05, value=("t1_slice_opacity",),
-                                    input=(wb.change_t1_slice_opacity, "[$event.target.value]"),
+                                    type="range", min=0, max=(f"t1_max_{axis}",), step=1,
+                                    value=(f"t1_idx_{axis}",),
+                                    disabled=(f"!t1_slice_{axis}",),
+                                    input=(wb.move_t1_slice, f"[{axis}, $event.target.value]"),
                                 )
+                        with html.Div(classes="t1-axis-control"):
+                            with html.Label(classes="t1-axis-head"):
+                                html.Span("切面不透明度")
+                                html.Span("{{ Math.round(t1_slice_opacity * 100) }}%", classes="mono t1-mm")
+                            html.Input(
+                                type="range", min=.15, max=1, step=.05, value=("t1_slice_opacity",),
+                                input=(wb.change_t1_slice_opacity, "[$event.target.value]"),
+                            )
             if has_vascular:
-                with html.Details(
-                    classes="scene-drawer scene-param-group vascular-drawer",
+                with html.Div(
+                    classes="scene-tab-pane vascular-bar",
                     id="vascular-3d-disclosure",
                     v_if=("has_vascular_3d || has_vascular_search || vascular_methods.length || vascular_loaded",),
-                    raw_attrs=['name="scene-param-group"'],
+                    v_show=("scene_param_tab === 'vascular'",),
                 ):
-                    with html.Summary(classes="scene-drawer-summary", title="三维血管与算法"):
-                        html.Span("三维血管", classes="drawer-title")
-                        with html.Span(classes="drawer-meta"):
-                            html.Span(
-                                "{{ vascular_3d_busy ? '重建中…' : "
-                                "(vascular_method ? (vascular_method.toUpperCase() + "
-                                "(vascular_render_mode === 'volume' ? ' · 连续' : "
-                                "(vascular_render_mode === 'mip' ? ' · MIP' : ''))) : "
-                                "(vascular_loaded ? (vascular_render_mode === 'surface' ? '已就绪' : '连续渲染') : '可载入')) }}",
-                                classes="drawer-badge is-vasc mono",
-                            )
-                    with html.Div(classes="scene-drawer-body vascular-bar"):
-                        with html.Div(classes="vascular-head"):
-                            with html.Label(classes="compact-field", v_if=("vascular_methods.length",)):
-                                html.Span("血管算法")
-                                with html.Select(
-                                    id="vascular-method-select",
-                                    v_model=("vascular_method", ""),
-                                    disabled=("vascular_3d_busy",),
-                                    change=(wb.change_vascular_method, "[$event.target.value]"),
-                                ):
-                                    html.Option(
-                                        "{{ method.label }}",
-                                        v_for="method in vascular_methods",
-                                        key=("method.id",), value=("method.id",),
-                                    )
-                            with html.Label(
-                                classes="compact-field",
-                                v_if=("has_vascular_continuous",),
-                                title="连续体渲染与连续 MIP 基于连续血管响应强度显示，可清晰保留细小皮层血管；二值等值面仅显示阈值分割网格",
+                    with html.Div(classes="scene-tab-meta"):
+                        html.Span("三维血管与算法", classes="field-label")
+                        html.Span(
+                            "{{ vascular_3d_busy ? '重建中…' : "
+                            "(vascular_method ? (vascular_method.toUpperCase() + "
+                            "(vascular_render_mode === 'volume' ? ' · 连续' : "
+                            "(vascular_render_mode === 'mip' ? ' · MIP' : ''))) : "
+                            "(vascular_loaded ? (vascular_render_mode === 'surface' ? '已就绪' : '连续渲染') : '可载入')) }}",
+                            classes="drawer-badge is-vasc mono",
+                        )
+                    with html.Div(classes="vascular-head"):
+                        with html.Label(classes="compact-field", v_if=("vascular_methods.length",)):
+                            html.Span("血管算法")
+                            with html.Select(
+                                id="vascular-method-select",
+                                v_model=("vascular_method", ""),
+                                disabled=("vascular_3d_busy",),
+                                change=(wb.change_vascular_method, "[$event.target.value]"),
                             ):
-                                html.Span("显示方式")
-                                with html.Select(
-                                    id="vascular-render-mode-select",
-                                    v_model=("vascular_render_mode", "surface"),
-                                    disabled=("vascular_3d_busy",),
-                                    change=(wb.change_vascular_render_mode, "[$event.target.value]"),
-                                ):
-                                    html.Option("二值等值面", value="surface")
-                                    html.Option("连续体渲染", value="volume")
-                                    html.Option("连续 MIP", value="mip")
-                            html.Span(
-                                "范围 {{ vascular_data_range }}",
-                                classes="field-label mono",
-                                v_if=("has_vascular_3d && vascular_data_range",),
-                            )
-                            html.Span(
-                                "深度 {{ vascular_search_min }}–{{ vascular_search_max }} mm",
-                                classes="field-label mono",
-                                v_if=("has_vascular_search",),
-                            )
-                            html.Span(
-                                "外扩 0–{{ vascular_outward_max }} mm",
-                                classes="field-label mono",
-                                v_if=("has_vascular_outward",),
-                            )
-                            html.Span(
-                                "受已保存搜索区限制",
-                                id="vascular-search-limited",
-                                classes="drawer-badge is-warn",
-                                v_if=("has_vascular_search && vascular_search_limited",),
-                                title="仅基于已有响应/掩膜的搜索覆盖，上限受预处理保存的血管搜索区限制",
-                            )
-                            html.Span(
-                                "{{ vascular_3d_busy ? '正在载入或重建血管表面…' : (vascular_stats || '血管表面就绪') }}",
-                                id="vascular-stats", classes="drawer-badge vascular-stats mono",
-                            )
-                        with html.Div(classes="vascular-controls", v_if=("has_vascular_3d",)):
-                            html.Span(
-                                "{{ vascular_render_mode === 'surface' ? '强度阈值' : '显示下限' }}",
-                                classes="vascular-control-label",
-                            )
-                            html.Input(
-                                type="range", id="vascular-threshold-slider",
-                                min=("vascular_min",), max=("vascular_max",), step=("vascular_step",),
-                                value=("vascular_threshold",),
-                                raw_attrs=['aria-label="血管强度阈值滑块"'],
-                                input=(wb.set_vascular_threshold_input, "[$event.target.value]"),
-                                change=(wb.apply_vascular_threshold, "[$event.target.value]"),
-                            )
-                            html.Input(
-                                type="number", id="vascular-threshold-input",
-                                step=("vascular_step",), v_model=("vascular_threshold",),
-                                raw_attrs=['aria-label="血管强度阈值数值"'],
-                                change=(wb.apply_vascular_threshold, "[$event.target.value]"),
-                            )
-                            html.Button(
-                                "应用阈值", id="apply-vascular-threshold", type="button", classes="quiet",
+                                html.Option(
+                                    "{{ method.label }}",
+                                    v_for="method in vascular_methods",
+                                    key=("method.id",), value=("method.id",),
+                                )
+                        with html.Label(
+                            classes="compact-field",
+                            v_if=("has_vascular_continuous",),
+                            title="连续体渲染与连续 MIP 基于连续血管响应强度显示，可清晰保留细小皮层血管；二值等值面仅显示阈值分割网格",
+                        ):
+                            html.Span("显示方式")
+                            with html.Select(
+                                id="vascular-render-mode-select",
+                                v_model=("vascular_render_mode", "surface"),
                                 disabled=("vascular_3d_busy",),
-                                click=(wb.apply_vascular_threshold, "[vascular_threshold]"),
-                            )
-                        with html.Div(
-                            classes="vascular-controls vascular-search-controls",
-                            id="vascular-search-controls",
+                                change=(wb.change_vascular_render_mode, "[$event.target.value]"),
+                            ):
+                                html.Option("二值等值面", value="surface")
+                                html.Option("连续体渲染", value="volume")
+                                html.Option("连续 MIP", value="mip")
+                        html.Span(
+                            "范围 {{ vascular_data_range }}",
+                            classes="field-label mono",
+                            v_if=("has_vascular_3d && vascular_data_range",),
+                        )
+                        html.Span(
+                            "深度 {{ vascular_search_min }}–{{ vascular_search_max }} mm",
+                            classes="field-label mono",
                             v_if=("has_vascular_search",),
-                        ):
-                            html.Span(
-                                "搜索深度（mm）",
-                                classes="vascular-control-label",
-                                title="从脑掩膜边界向内的最大距离（mm），仅裁剪已有血管响应或掩膜覆盖范围",
-                            )
-                            html.Input(
-                                type="range", id="vascular-search-slider",
-                                min=("vascular_search_min",), max=("vascular_search_max",),
-                                step=("vascular_search_step",), value=("vascular_search_depth",),
-                                raw_attrs=['aria-label="搜索深度滑块（mm）"'],
-                                input=(wb.set_vascular_search_depth_input, "[$event.target.value]"),
-                                change=(wb.apply_vascular_search_depth, "[$event.target.value]"),
-                            )
-                            html.Input(
-                                type="number", id="vascular-search-input",
-                                min=("vascular_search_min",), max=("vascular_search_max",),
-                                step=("vascular_search_step",), v_model=("vascular_search_depth",),
-                                raw_attrs=['aria-label="搜索深度（mm）"'],
-                                change=(wb.apply_vascular_search_depth, "[$event.target.value]"),
-                            )
-                            html.Button(
-                                "应用深度", id="apply-vascular-search", type="button", classes="quiet",
-                                disabled=("vascular_3d_busy",),
-                                click=(wb.apply_vascular_search_depth, "[vascular_search_depth]"),
-                            )
-                        with html.Div(
-                            classes="vascular-controls vascular-outward-controls",
-                            id="vascular-outward-controls",
+                        )
+                        html.Span(
+                            "外扩 0–{{ vascular_outward_max }} mm",
+                            classes="field-label mono",
                             v_if=("has_vascular_outward",),
-                        ):
-                            html.Span(
-                                "脑外扩展（mm）",
-                                classes="vascular-control-label",
-                                title="从脑掩膜边界向外扩展的最大距离（mm），仅用已有未裁剪原始概率图做三维预览",
-                            )
-                            html.Input(
-                                type="range", id="vascular-outward-slider",
-                                min=("vascular_outward_min",), max=("vascular_outward_max",),
-                                step=("vascular_outward_step",), value=("vascular_outward_mm",),
-                                raw_attrs=['aria-label="脑外扩展滑块（mm）"'],
-                                input=(wb.set_vascular_outward_input, "[$event.target.value]"),
-                                change=(wb.apply_vascular_outward, "[$event.target.value]"),
-                            )
-                            html.Input(
-                                type="number", id="vascular-outward-input",
-                                min=("vascular_outward_min",), max=("vascular_outward_max",),
-                                step=("vascular_outward_step",), v_model=("vascular_outward_mm",),
-                                raw_attrs=['aria-label="脑外扩展（mm）"'],
-                                change=(wb.apply_vascular_outward, "[$event.target.value]"),
-                            )
-                            html.Button(
-                                "应用外扩", id="apply-vascular-outward", type="button", classes="quiet",
-                                disabled=("vascular_3d_busy",),
-                                click=(wb.apply_vascular_outward, "[vascular_outward_mm]"),
-                            )
-                        with html.Div(
-                            classes="vascular-foot",
-                            v_if=("has_vascular_3d || has_vascular_search || has_vascular_outward",),
-                        ):
-                            html.Span(
-                                "仅更新 3D 预览；2D 切片叠加与距离分析使用已保存结果。",
-                                id="vascular-preview-note",
-                                classes="field-label vascular-note",
-                                v_if=("has_vascular_search || has_vascular_outward",),
-                            )
-                            html.Button(
-                                "默认/保存结果", id="reset-vascular-threshold", type="button",
-                                classes="quiet vascular-reset-btn",
-                                disabled=("vascular_3d_busy",),
-                                click=wb.reset_vascular_threshold,
-                            )
+                        )
+                        html.Span(
+                            "受已保存搜索区限制",
+                            id="vascular-search-limited",
+                            classes="drawer-badge is-warn",
+                            v_if=("has_vascular_search && vascular_search_limited",),
+                            title="仅基于已有响应/掩膜的搜索覆盖，上限受预处理保存的血管搜索区限制",
+                        )
+                        html.Span(
+                            "{{ vascular_3d_busy ? '正在载入或重建血管表面…' : (vascular_stats || '血管表面就绪') }}",
+                            id="vascular-stats", classes="drawer-badge vascular-stats mono",
+                        )
+                    with html.Div(classes="vascular-controls", v_if=("has_vascular_3d",)):
+                        html.Span(
+                            "{{ vascular_render_mode === 'surface' ? '强度阈值' : '显示下限' }}",
+                            classes="vascular-control-label",
+                        )
+                        html.Input(
+                            type="range", id="vascular-threshold-slider",
+                            min=("vascular_min",), max=("vascular_max",), step=("vascular_step",),
+                            value=("vascular_threshold",),
+                            raw_attrs=['aria-label="血管强度阈值滑块"'],
+                            input=(wb.set_vascular_threshold_input, "[$event.target.value]"),
+                            change=(wb.apply_vascular_threshold, "[$event.target.value]"),
+                        )
+                        html.Input(
+                            type="number", id="vascular-threshold-input",
+                            step=("vascular_step",), v_model=("vascular_threshold",),
+                            raw_attrs=['aria-label="血管强度阈值数值"'],
+                            change=(wb.apply_vascular_threshold, "[$event.target.value]"),
+                        )
+                        html.Button(
+                            "应用阈值", id="apply-vascular-threshold", type="button", classes="quiet",
+                            disabled=("vascular_3d_busy",),
+                            click=(wb.apply_vascular_threshold, "[vascular_threshold]"),
+                        )
+                    with html.Div(
+                        classes="vascular-controls vascular-search-controls",
+                        id="vascular-search-controls",
+                        v_if=("has_vascular_search",),
+                    ):
+                        html.Span(
+                            "搜索深度（mm）",
+                            classes="vascular-control-label",
+                            title="从脑掩膜边界向内的最大距离（mm），仅裁剪已有血管响应或掩膜覆盖范围",
+                        )
+                        html.Input(
+                            type="range", id="vascular-search-slider",
+                            min=("vascular_search_min",), max=("vascular_search_max",),
+                            step=("vascular_search_step",), value=("vascular_search_depth",),
+                            raw_attrs=['aria-label="搜索深度滑块（mm）"'],
+                            input=(wb.set_vascular_search_depth_input, "[$event.target.value]"),
+                            change=(wb.apply_vascular_search_depth, "[$event.target.value]"),
+                        )
+                        html.Input(
+                            type="number", id="vascular-search-input",
+                            min=("vascular_search_min",), max=("vascular_search_max",),
+                            step=("vascular_search_step",), v_model=("vascular_search_depth",),
+                            raw_attrs=['aria-label="搜索深度（mm）"'],
+                            change=(wb.apply_vascular_search_depth, "[$event.target.value]"),
+                        )
+                        html.Button(
+                            "应用深度", id="apply-vascular-search", type="button", classes="quiet",
+                            disabled=("vascular_3d_busy",),
+                            click=(wb.apply_vascular_search_depth, "[vascular_search_depth]"),
+                        )
+                    with html.Div(
+                        classes="vascular-controls vascular-outward-controls",
+                        id="vascular-outward-controls",
+                        v_if=("has_vascular_outward",),
+                    ):
+                        html.Span(
+                            "脑外扩展（mm）",
+                            classes="vascular-control-label",
+                            title="从脑掩膜边界向外扩展的最大距离（mm），仅用已有未裁剪原始概率图做三维预览",
+                        )
+                        html.Input(
+                            type="range", id="vascular-outward-slider",
+                            min=("vascular_outward_min",), max=("vascular_outward_max",),
+                            step=("vascular_outward_step",), value=("vascular_outward_mm",),
+                            raw_attrs=['aria-label="脑外扩展滑块（mm）"'],
+                            input=(wb.set_vascular_outward_input, "[$event.target.value]"),
+                            change=(wb.apply_vascular_outward, "[$event.target.value]"),
+                        )
+                        html.Input(
+                            type="number", id="vascular-outward-input",
+                            min=("vascular_outward_min",), max=("vascular_outward_max",),
+                            step=("vascular_outward_step",), v_model=("vascular_outward_mm",),
+                            raw_attrs=['aria-label="脑外扩展（mm）"'],
+                            change=(wb.apply_vascular_outward, "[$event.target.value]"),
+                        )
+                        html.Button(
+                            "应用外扩", id="apply-vascular-outward", type="button", classes="quiet",
+                            disabled=("vascular_3d_busy",),
+                            click=(wb.apply_vascular_outward, "[vascular_outward_mm]"),
+                        )
+                    with html.Div(
+                        classes="vascular-foot",
+                        v_if=("has_vascular_3d || has_vascular_search || has_vascular_outward",),
+                    ):
+                        html.Span(
+                            "仅更新 3D 预览；2D 切片叠加与距离分析使用已保存结果。",
+                            id="vascular-preview-note",
+                            classes="field-label vascular-note",
+                            v_if=("has_vascular_search || has_vascular_outward",),
+                        )
+                        html.Button(
+                            "默认/保存结果", id="reset-vascular-threshold", type="button",
+                            classes="quiet vascular-reset-btn",
+                            disabled=("vascular_3d_busy",),
+                            click=wb.reset_vascular_threshold,
+                        )
 
 
 def build_registration_controls(wb):
@@ -1838,7 +1887,10 @@ def build_registration_controls(wb):
 
 
 def build_inspector(wb):
-    with html.Div(classes="inspector-summary"):
+    with html.Div(
+        classes="inspector-summary",
+        v_show=("left_tab === 'contacts' || left_tab === 'photo'",),
+    ):
         with html.Div(classes="inspector-top"):
             with html.Div(classes="selected-block"):
                 html.Span("当前触点", classes="field-label")
@@ -1870,7 +1922,7 @@ def build_inspector(wb):
                 html.Span("{{ detail.photo }}", classes="mono", id="photo-coordinates")
     with html.Div(
         classes="contacts-pane", id="contacts-pane",
-        v_show=("left_tab === 'contacts' || !photos.length",),
+        v_show=("left_tab === 'contacts'",),
     ):
         with html.Div(classes="contact-scroll", id="contact-scroll"):
             with html.Div(

@@ -206,7 +206,7 @@ class Workbench:
         slice_overlay_options = list(asset_summary.get("overlays") or self._legacy_overlay_options(case))
         default_overlays = [
             item["id"] for item in slice_overlay_options
-            if item["id"] in ("brain", "tumor", "vascular")
+            if item["id"] in ("brain", "tumor", "vascular", "ventricles")
         ]
         vascular_methods = list(asset_summary.get("vascular_methods") or [])
         active_vascular_method = (
@@ -256,7 +256,8 @@ class Workbench:
             "message_kind": "info",
             "downloads": [],
             "export_dir": "",
-            "left_tab": "contacts",
+            "left_tab": "arrays",
+            "scene_param_tab": "layers",
             "selected": self.placement.selected,
             "contacts": [],
             "contact_grid_rows": self.placement.array_shape[0] if self.placement.array_shape else 0,
@@ -544,6 +545,8 @@ class Workbench:
             return "layer-slot-c3r2", (1, 2)
         if layer_id in ("vascular", "vascular_surface", VASCULAR_LAYER_ID) or "血管" in label:
             return "layer-slot-c1r3", (2, 0)
+        if layer_id in ("ventricles", "ventricles_surface") or "脑室" in label:
+            return "layer-slot-c2r3", (2, 1)
         return "", (3, 0)
 
     def _organize_layers(self, items):
@@ -573,7 +576,7 @@ class Workbench:
             self.active_photo = next(iter(self.placement.photo_ids), photos[0].photo_id if photos else "")
         photo = self.case.photo(self.active_photo)
         self.state.photos = [{"id": item.photo_id, "label": item.label} for item in photos]
-        if not photos and self.state.left_tab != "contacts":
+        if not photos and self.state.left_tab == "photo":
             self.state.left_tab = "contacts"
         self.state.active_photo = self.active_photo
         self.state.photo_calibrated = self.active_photo in self.calibrations
@@ -4481,6 +4484,13 @@ class Workbench:
             self.state.left_tab = "photo"
         elif tab == "contacts":
             self.state.left_tab = "contacts"
+        elif tab == "arrays":
+            self.state.left_tab = "arrays"
+
+    def set_scene_param_tab(self, tab):
+        allowed = {"layers", "parcellation", "envelope", "t1", "vascular"}
+        if tab in allowed:
+            self.state.scene_param_tab = tab
 
     def set_active_tab(self, tab):
         self.state.active_tab = tab

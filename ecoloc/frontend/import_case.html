@@ -633,6 +633,27 @@
           attachVascularInput.click();
           return;
         }
+        if (action === 'ventricles') {
+          setLocalizeBusy(true);
+          setBoxFeedback(
+            localizeFeedback,
+            `正在为病例 ${id} 重建脑室图层（首次无缓存 ASEG 时将调用 FreeSurfer SynthSeg，约 1–2 分钟，请稍候）…`,
+          );
+          try {
+            const res = await fetch(`/ventricles/${encodeURIComponent(id)}`, { method: 'POST' });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+              window.location.reload();
+              return;
+            }
+            setBoxFeedback(localizeFeedback, data.error || '补建脑室失败，请确认 FreeSurfer 环境已配置。', true);
+          } catch (_) {
+            setBoxFeedback(localizeFeedback, '与本机服务的连接中断。', true);
+          } finally {
+            setLocalizeBusy(false);
+          }
+          return;
+        }
         if (action === 'delete' && !window.confirm(`确定删除病例 ${id} 及其所有本地定位和包络面文件吗？此操作不可恢复。`)) {
           return;
         }

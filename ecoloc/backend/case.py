@@ -7,7 +7,7 @@ from pathlib import Path, PureWindowsPath
 import csv
 import json
 import math
-from threading import Lock
+from threading import RLock
 from typing import TYPE_CHECKING
 
 import nibabel as nib
@@ -24,12 +24,13 @@ from .placement import (
 )
 from .synthetic import COLUMNS, PITCH_MM, ROWS, make_photo, make_placement, make_surface
 from .vascular_3d import VascularVolume3D
+from .ventricles import VENTRICLE_COLOR, VENTRICLE_LABEL, VENTRICLE_LAYER_ID, VENTRICLE_MASK_LABEL, VENTRICLE_OPACITY
 
 if TYPE_CHECKING:
     from .asset_catalog import AssetCatalog
 
 
-_case_manifest_lock = Lock()
+_case_manifest_lock = RLock()
 NATIVE_TUMOR_SURFACE = "native_space/surfaces/tumor.vtp"
 
 
@@ -105,8 +106,9 @@ class Case:
         saved_files = reference.get("files")
         if not isinstance(files, dict) or not isinstance(saved_files, dict):
             return False
-        files = {key: value for key, value in files.items() if key != "vascular_volume"}
-        saved_files = {key: value for key, value in saved_files.items() if key != "vascular_volume"}
+        display_assets = {"vascular_volume", VENTRICLE_LAYER_ID, "ventricles_surface"}
+        files = {key: value for key, value in files.items() if key not in display_assets}
+        saved_files = {key: value for key, value in saved_files.items() if key not in display_assets}
         current = {**self.reference, "files": files}
         saved = {**reference, "files": saved_files}
         if current == saved:
@@ -368,6 +370,28 @@ def tumor_mask(case):
     return next((mask for mask in case.masks if mask.label == "病灶掩膜"), None)
 
 
+def _load_ventricle_layer(root, data, reference, assets, files):
+    mesh = None
+    if "ventricles_surface" in data:
+        definition = data["ventricles_surface"]
+        source = case_asset_path(root, definition["path"])
+        if source.is_file():
+            frame = definition["frame"]
+            mesh = load_world_mesh(source, frame)
+            files["ventricles_surface"] = {"sha256": file_hash(source), "input_frame": frame}
+    if assets is not None:
+        mask_path = assets.spaces["native_space"].overlays.get(VENTRICLE_LAYER_ID)
+        if mask_path is not None:
+            if mesh is None:
+                mask = MaskVolume.read(mask_path, VENTRICLE_MASK_LABEL, reference=reference, allow_uniform=True)
+                if mask.mask.any():
+                    mesh = mask.surface()
+            files[VENTRICLE_LAYER_ID] = {"sha256": file_hash(mask_path)}
+    if mesh is not None:
+        return Layer(VENTRICLE_LAYER_ID, VENTRICLE_LABEL, mesh, VENTRICLE_COLOR, VENTRICLE_OPACITY)
+    return None
+
+
 def load_manifest(path, photo_paths=()):
     """Read an explicit manifest of already registered case assets."""
     from .asset_catalog import NATIVE, discover_case_assets, select_vascular_method
@@ -398,6 +422,7 @@ def load_manifest(path, photo_paths=()):
             if method is None:
                 vascular_volume = VascularVolume3D.read(source, reference=t1)
             files["vascular_volume"] = {"sha256": file_hash(source)}
+        ventricles = _load_ventricle_layer(root, data, t1, assets, files)
     ras = t1.affine
     fs = None
     if "freesurfer_reference" in data:
@@ -493,6 +518,8 @@ def load_manifest(path, photo_paths=()):
         layers.append(Layer(key, label, mesh, color, .55))
         measurement_surfaces.append(MeasurementSurface(key, label, mesh))
         files[key] = {"sha256": file_hash(source), "input_frame": definition["frame"]}
+    if ventricles is not None:
+        layers.append(ventricles)
     brain = None
     if "brain" in data:
         source = case_asset_path(root, data["brain"])

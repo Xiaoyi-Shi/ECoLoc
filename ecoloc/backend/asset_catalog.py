@@ -13,6 +13,7 @@ from .imaging import MaskVolume, affine_ok, same_grid
 from .placement import finite_number
 from .slices import SliceRenderer
 from .vascular_3d import VascularVolume3D
+from .ventricles import VENTRICLE_MASK_LABEL
 
 
 NATIVE = "native_space"
@@ -27,6 +28,7 @@ OVERLAYS = {
     "vascular_search": ("vascular_search_mask", "血管搜索范围", (138, 215, 154)),
     "vascular_exclusion": ("vascular_exclusion_mask", "血管排除范围", (228, 147, 223)),
     "vascular": (None, "血管掩膜", (115, 218, 224)),
+    "ventricles": ("ventricles_mask", VENTRICLE_MASK_LABEL, (96, 165, 250)),
 }
 VASCULAR_OVERLAY_FIELD = {
     "vascular": "mask", "vascular_search": "search_roi", "vascular_exclusion": "excluded_regions",
@@ -137,11 +139,8 @@ def discover_case_assets(root, reference, manifest):
     if not isinstance(methods, dict) or any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", key) for key in methods):
         raise ValueError("血管算法清单包含无效名称")
     native = _discover_space(root, NATIVE, reference, methods)
-    if not native.modalities and not native.overlays and not native.vascular:
-        return None
-
     native_overlays = dict(native.overlays)
-    for key in ("brain", "tumor", "vascular"):
+    for key in ("brain", "tumor", "vascular", "ventricles"):
         if key in manifest:
             path = case_asset_path(root, manifest[key])
             if not (key == "vascular" and manifest.get("vascular_volume_override")
@@ -165,6 +164,8 @@ def discover_case_assets(root, reference, manifest):
         transform = _existing(root, Path(transform_dir) / transform_name)
         if transform is not None:
             spaces[MNI] = _discover_space(root, MNI, mni_reference, methods)
+    if not (native.modalities or native.overlays or native.vascular or "ventricles" in native_overlays or MNI in spaces):
+        return None
 
     provenance = _metadata(_existing(root, "qc/provenance.json")).get("modalities", {})
     if not isinstance(provenance, dict):

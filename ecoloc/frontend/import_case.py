@@ -17,9 +17,9 @@ from aiohttp import web
 
 from ecoloc.backend.import_service import (
     CASE_ID, attach_vascular_to_case, build_imported_manifest, case_has_vascular,
-    check_hd_bet_weights, delete_case_directory, extract_cli_args, list_saved_case_manifests,
-    match_volume_suffix, read_case_metadata, read_log_tail, sanitize_case_label,
-    validate_volumes, write_case_manifest,
+    case_has_ventricles, check_hd_bet_weights, delete_case_directory, extract_cli_args,
+    list_saved_case_manifests, match_volume_suffix, read_case_metadata, read_log_tail,
+    sanitize_case_label, validate_volumes, write_case_manifest,
 )
 from ecoloc.backend.pipeline_service import PipelineService
 
@@ -157,11 +157,12 @@ class CaseImporter:
             case_has_vascular(manifest_path)
             or (folder / "vascular" / "manifest.json").is_file()
         )
+        has_ventricles = case_has_ventricles(manifest_path)
         has_mni = (folder / "mni_1mm").is_dir()
         has_placement = (folder / "placement" / "project.json").is_file()
         entry = self.workbenches.get(case_id)
         running = entry is not None and entry[0].returncode is None
-        return case_id, label, has_tumor, has_vascular, has_mni, has_placement, running, mtime
+        return case_id, label, has_tumor, has_vascular, has_ventricles, has_mni, has_placement, running, mtime
 
     async def _list_external_cases(self):
         if self._pipeline is None and not (self.root / ".pipeline" / "jobs.sqlite3").is_file():
@@ -182,13 +183,15 @@ class CaseImporter:
         local_manifests = list_saved_case_manifests(self.root)
         local_paths = {path.resolve() for path in local_manifests}
         for path in local_manifests:
-            case_id, label, has_tumor, has_vascular, has_mni, has_placement, running, mtime = self._case_summary(path)
+            case_id, label, has_tumor, has_vascular, has_ventricles, has_mni, has_placement, running, mtime = self._case_summary(path)
             title = escape(label) if label else f"病例 {case_id}"
             badges = []
             if has_tumor:
                 badges.append('<span class="badge">含肿瘤掩膜</span>')
             if has_vascular:
                 badges.append('<span class="badge badge-vasc">含血管模态</span>')
+            if has_ventricles:
+                badges.append('<span class="badge badge-vent">含脑室</span>')
             if has_mni:
                 badges.append('<span class="badge">含 MNI</span>')
             if has_placement:
@@ -196,6 +199,11 @@ class CaseImporter:
             if running:
                 badges.append('<span class="badge badge-live">运行中</span>')
             vasc_label = "更换血管" if has_vascular else "补充血管"
+            vent_btn = (
+                ""
+                if has_ventricles else
+                f'<button class="quiet" type="button" data-action="ventricles" data-id="{escape(case_id)}">补建脑室</button>'
+            )
             stop_btn = (
                 f'<button class="quiet" type="button" data-action="stop" data-id="{escape(case_id)}">停止</button>'
                 if running else ""
@@ -211,6 +219,7 @@ class CaseImporter:
                 f'<form class="case-open-form" action="/open/{escape(case_id)}" method="post">'
                 '<button class="quiet case-open" type="submit">进入电极定位</button></form>'
                 f'<button class="quiet" type="button" data-action="vascular" data-id="{escape(case_id)}">{vasc_label}</button>'
+                f'{vent_btn}'
                 f'{stop_btn}'
                 f'<button class="quiet case-danger" type="button" data-action="delete" data-id="{escape(case_id)}">删除</button>'
                 '</div></li>'
@@ -228,7 +237,7 @@ class CaseImporter:
             if resolved in local_paths:
                 continue
             if mpath.is_file():
-                case_id, label, has_tumor, has_vascular, has_mni, has_placement, running, mtime = self._case_summary(
+                case_id, label, has_tumor, has_vascular, has_ventricles, has_mni, has_placement, running, mtime = self._case_summary(
                     mpath, case_id_override=reg_id, label_override=str(item.get("label") or "").strip(),
                 )
                 has_placement = has_placement or (
@@ -237,7 +246,7 @@ class CaseImporter:
             else:
                 case_id = reg_id
                 label = str(item.get("label") or "").strip()
-                has_tumor = has_vascular = has_mni = has_placement = running = False
+                has_tumor = has_vascular = has_ventricles = has_mni = has_placement = running = False
                 mtime = "清单路径不可读"
             title = escape(label) if label else f"病例 {escape(case_id)}"
             badges = ['<span class="badge">外部登记</span>']
@@ -245,12 +254,18 @@ class CaseImporter:
                 badges.append('<span class="badge">含肿瘤掩膜</span>')
             if has_vascular:
                 badges.append('<span class="badge badge-vasc">含血管模态</span>')
+            if has_ventricles:
+                badges.append('<span class="badge badge-vent">含脑室</span>')
             if has_mni:
                 badges.append('<span class="badge">含 MNI</span>')
             if has_placement:
                 badges.append('<span class="badge">含定位记录</span>')
             if running:
                 badges.append('<span class="badge badge-live">运行中</span>')
+            vent_btn = (
+                f'<button class="quiet" type="button" data-action="ventricles" data-id="{escape(case_id)}">补建脑室</button>'
+                if (mpath.is_file() and not has_ventricles) else ""
+            )
             stop_btn = (
                 f'<button class="quiet" type="button" data-action="stop" data-id="{escape(case_id)}">停止</button>'
                 if running else ""
@@ -265,6 +280,7 @@ class CaseImporter:
                 '<div class="case-actions">'
                 f'<form class="case-open-form" action="/open/{escape(case_id)}" method="post">'
                 '<button class="quiet case-open" type="submit">进入电极定位</button></form>'
+                f'{vent_btn}'
                 f'{stop_btn}'
                 f'<button class="quiet case-danger" type="button" data-action="unregister" data-id="{escape(case_id)}" data-label="{title}">移出列表</button>'
                 '</div></li>'
@@ -446,6 +462,30 @@ class CaseImporter:
             if entry is not None:
                 await self.stop(entry[0])
         return web.json_response({"updated": True, "filename": filename})
+
+    async def generate_ventricles(self, request):
+        self.check_origin(request)
+        case_id = request.match_info["case_id"]
+        manifest_path = None
+        if CASE_ID.fullmatch(case_id) and (self.root / case_id / "case.json").is_file():
+            manifest_path = self.root / case_id / "case.json"
+        elif SAFE_CASE_KEY.fullmatch(case_id):
+            registered = await self._find_registered_case(case_id)
+            if registered is not None:
+                candidate = Path(registered["manifest_path"])
+                if candidate.is_file():
+                    manifest_path = candidate
+        if manifest_path is None:
+            raise web.HTTPNotFound()
+        async with self.workbench_lock:
+            entry = self.workbenches.pop(case_id, None)
+            if entry is not None:
+                await self.stop(entry[0])
+        try:
+            result = await asyncio.to_thread(self.pipeline.generate_case_ventricles, manifest_path)
+        except (ValueError, OSError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"updated": True, **result})
 
     async def reopen_case(self, request):
         self.check_origin(request)
@@ -810,6 +850,7 @@ def create_app(importer: CaseImporter):
     app.router.add_post("/cancel", importer.cancel_import)
     app.router.add_post("/open/{case_id}", importer.reopen_case)
     app.router.add_post("/vascular/{case_id}", importer.upload_vascular)
+    app.router.add_post("/ventricles/{case_id}", importer.generate_ventricles)
     app.router.add_post("/stop/{case_id}", importer.stop_case)
     app.router.add_post("/delete/{case_id}", importer.delete_case)
     app.router.add_post("/unregister/{case_id}", importer.unregister_case)

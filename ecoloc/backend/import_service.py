@@ -15,6 +15,7 @@ from .case import _case_manifest_lock, case_asset_path, load_reference_volume
 from .imaging import MaskVolume
 from .placement import atomic_json
 from .vascular_3d import VascularVolume3D
+from .ventricles import NATIVE_VENTRICLES_MASK
 
 
 VOLUME_SUFFIXES = (".nii.gz", ".nii", ".mgz", ".mgh")
@@ -100,6 +101,17 @@ def case_has_vascular(manifest_path) -> bool:
     return isinstance(data, dict) and "vascular_volume" in data
 
 
+def case_has_ventricles(manifest_path: Path) -> bool:
+    path = Path(manifest_path)
+    if (path.parent / NATIVE_VENTRICLES_MASK).is_file():
+        return True
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and ("ventricles" in data or "ventricles_surface" in data)
+
+
 def _protected_case_assets(case_dir, manifest):
     def paths(value):
         if isinstance(value, str):
@@ -114,7 +126,7 @@ def _protected_case_assets(case_dir, manifest):
 
     keys = (
         "reference", "freesurfer_reference", "electrodes", "tumor", "vascular", "brain",
-        "photos", "surfaces", "tumor_surface", "vascular_surface", "spaces", "modalities",
+        "photos", "surfaces", "tumor_surface", "vascular_surface", "ventricles", "ventricles_surface", "spaces", "modalities",
         "overlays", "vascular_methods", "transforms",
     )
     protected = {path for key in keys for path in paths(manifest.get(key))}

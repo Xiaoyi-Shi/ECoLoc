@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 from threading import Condition, Event, Lock, Thread
 from uuid import uuid4
 from zipfile import BadZipFile
+from zlib import error as ZlibError
 
 import nibabel as nib
 from nibabel.filebasedimages import ImageFileError
@@ -25,7 +26,10 @@ from nibabel.processing import resample_from_to
 import numpy as np
 from scipy.io import loadmat
 
-from .case import case_asset_path, file_hash, load_manifest, load_reference_volume, load_world_mesh
+from .asset_catalog import MNI
+from .case import (
+    _case_manifest_lock, case_asset_path, file_hash, load_manifest, load_reference_volume, load_world_mesh, tumor_mask,
+)
 from .container_providers import CAPABILITIES, LEGACY_FLAGS, ProviderResolver, provider_info
 from .docker_runner import CONTROL, DockerRunner, EXECUTABLE, M2FTRANS_CHECKPOINT, M2FTRANS_IMAGE, VASCULAR_IMAGE
 from .imaging import (
@@ -40,9 +44,13 @@ from .input_inventory import (
 from .job_store import JobStore
 from .model_registry import MODELS, ModelDownloadCancelled, ModelRegistry, disk_sha256
 from .parcellation import discover_fs_annots
-from .placement import atomic_json
+from .placement import atomic_json, write_json
 from .runtime_config import MNI_TEMPLATE, RuntimeConfig, config_path, path_exists, update_saved
 from .vascular_3d import VascularVolume3D
+from .ventricles import (
+    ENVELOPE_ASEG_LABELS, NATIVE_VENTRICLES_MASK, NATIVE_VENTRICLES_SURFACE, extract_ventricles_from_aseg,
+    write_ventricle_assets,
+)
 
 
 MODALITY_ORDER = ("t1", "t1ce", "t2", "flair")
@@ -892,6 +900,136 @@ class PipelineService:
             raise ValueError(f"病例清单或相关资产无效：{exc}") from exc
         return self._store.register(self._external_case_id(path), case.label, path)
 
+    def generate_case_ventricles(self, manifest_path: str | Path) -> dict:
+        """Backfill a saved case's ventricular display assets in native and MNI space."""
+        manifest = Path(manifest_path).resolve()
+        if manifest.name.lower() != "case.json" or not manifest.is_file():
+            raise ValueError("请选择本机病例目录中的 case.json。")
+        root = manifest.parent
+        with _case_manifest_lock:
+            try:
+                case = load_manifest(manifest)
+            except (OSError, KeyError, TypeError, RuntimeError, ImageFileError) as exc:
+                raise ValueError(f"病例清单或相关资产无效：{exc}") from exc
+            cached = case_asset_path(root, ENVELOPE_ASEG_LABELS)
+            lesion = tumor_mask(case)
+            result = None
+            if cached.is_file():
+                with suppress(OSError, EOFError, ImageFileError, ValueError, ZlibError):
+                    result = extract_ventricles_from_aseg(
+                        load_reference_volume(cached), case.reference_image,
+                        tumor_mask=lesion.mask if lesion is not None else None,
+                    )
+            if result is not None:
+                return self._publish_case_ventricles(case, result, used_cached_aseg=True)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            source = case_asset_path(root, data["reference"])
+            reference_hash = case.reference["files"]["reference_volume"]["sha256"]
+
+        containers, error = self._containers()
+        provider, reason = self._resolver().resolve("recon_all_clinical", containers, error)
+        if not provider:
+            raise ValueError(f"生成脑室需要 FreeSurfer Docker 镜像或 .simg/.sif 镜像及有效的 license.txt。{reason}")
+        scratch = self.root / ".pipeline"
+        if not self._is_unified(provider):
+            scratch = self.runner.scratch_root(provider)
+            if scratch is None:
+                raise ValueError("FreeSurfer 容器缺少可用的共享处理目录。")
+        with TemporaryDirectory(prefix=".ecoloc-synthseg-", dir=scratch) as temporary:
+            aseg = self._synthseg_aseg(provider, source, Path(temporary))
+            with _case_manifest_lock:
+                case = load_manifest(manifest)
+                if case.reference["files"]["reference_volume"]["sha256"] != reference_hash:
+                    raise ValueError("生成脑室期间参考影像已更改，请重试。")
+                lesion = tumor_mask(case)
+                result = extract_ventricles_from_aseg(
+                    aseg, case.reference_image, tumor_mask=lesion.mask if lesion is not None else None,
+                )
+                return self._publish_case_ventricles(case, result, used_cached_aseg=False)
+
+    def _synthseg_aseg(self, provider, source, scratch):
+        inputs, output = scratch / "input", scratch / "output"
+        inputs.mkdir()
+        output.mkdir()
+        reference_path, aseg_path = inputs / "ref.nii.gz", output / "aseg.nii.gz"
+        _write_volume(source, reference_path, dtype=np.float32)
+        if self._is_unified(provider):
+            self._run_isolated(None, provider, inputs, output, [
+                "mri_synthseg", "--i", "/input/ref.nii.gz", "--o", "/output/aseg.nii.gz",
+                "--threads", str(self.threads), "--robust",
+            ])
+        else:
+            command = self.runner.synthseg_command(provider, scratch, reference_path, aseg_path, self.threads)
+            self._run(None, command, docker=True)
+        if not aseg_path.is_file():
+            raise ValueError("FreeSurfer mri_synthseg 未生成 ASEG 分割。")
+        return load_reference_volume(aseg_path)
+
+    @staticmethod
+    def _publish_case_ventricles(case, result, *, used_cached_aseg):
+        """Publish a complete backfill while the caller holds the case manifest lock."""
+        aligned, mask, mesh = result
+        if mask is None:
+            raise ValueError("未能从 ASEG 分割中提取到脑室区域。")
+        manifest = case.manifest_path
+        root = manifest.parent
+        voxels = int(np.count_nonzero(mask.mask))
+        triangles = int(mesh.n_faces)
+        volume_ml = voxels * abs(float(np.linalg.det(mask.affine[:3, :3]))) / 1000
+        metadata = {"voxels": voxels, "volume_ml": volume_ml, "triangles": triangles,
+                    "tumor_excluded": tumor_mask(case) is not None,
+                    "used_cached_aseg": used_cached_aseg}
+        with TemporaryDirectory(prefix=".ventricles-", dir=root) as temporary:
+            staging = Path(temporary)
+            labels_path = staging / ENVELOPE_ASEG_LABELS
+            labels_path.parent.mkdir()
+            nib.save(aligned, labels_path)
+            fields = write_ventricle_assets(staging, mask, mesh)
+            files = [ENVELOPE_ASEG_LABELS, NATIVE_VENTRICLES_MASK, NATIVE_VENTRICLES_SURFACE]
+            assets = case.assets
+            if (root / MNI).is_dir() and assets is not None and MNI in assets.spaces and assets.native_to_mni is not None:
+                mni_reference = load_reference_volume(assets.spaces[MNI].reference)
+                ras = affine_ok(np.loadtxt(assets.native_to_mni))
+                mni_mask = f"{MNI}/ventricles_mask.nii.gz"
+                mni_surface = f"{MNI}/surfaces/ventricles.vtp"
+                (staging / mni_surface).parent.mkdir(parents=True)
+                _warp_volume(staging / NATIVE_VENTRICLES_MASK, mni_reference, ras, staging / mni_mask, mask=True)
+                mesh.transform(ras, inplace=False).save(staging / mni_surface)
+                files.extend((mni_mask, mni_surface))
+            provenance = "qc/provenance.json"
+            provenance_path = case_asset_path(root, provenance)
+            if provenance_path.is_file():
+                data = json.loads(provenance_path.read_text(encoding="utf-8-sig"))
+                (staging / "qc").mkdir()
+                write_json(staging / provenance, {**data, "ventricles": metadata})
+                files.append(provenance)
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            write_json(staging / manifest.name, {**data, **fields})
+            files.append(manifest.name)
+
+            previous = staging / "previous"
+            previous.mkdir()
+            published = []
+            try:
+                for index, relative in enumerate(files):
+                    target = case_asset_path(root, relative)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    backup = previous / str(index) if target.is_file() else None
+                    if backup is not None:
+                        shutil.copyfile(target, backup)
+                    os.replace(staging / relative, target)
+                    published.append((target, backup))
+                load_manifest(manifest)
+            except BaseException:
+                for target, backup in reversed(published):
+                    if backup is None:
+                        target.unlink()
+                    else:
+                        os.replace(backup, target)
+                raise
+        return {"ok": True, "voxels": voxels, "volume_ml": volume_ml, "triangles": triangles,
+                "manifest_path": str(manifest), "used_cached_aseg": used_cached_aseg}
+
     @staticmethod
     def _external_case_id(path):
         key = hashlib.sha256(os.path.normcase(str(path)).encode()).hexdigest()[:24]
@@ -1546,7 +1684,11 @@ class PipelineService:
                         self._store.update(job_id, state="failed", error=message, log=message)
 
     def _run(self, job, command, *, docker=False, env=None):
-        self._check()
+        if job is not None:
+            self._check()
+        elif self._closing.is_set():
+            raise ValueError("服务已关闭，无法生成脑室。")
+        cancel = self._closing if job is None else self._cancelled
         command = list(map(str, command))
         if not docker:
             command = [sys.executable, "-c", CONTROL, *command]
@@ -1561,6 +1703,8 @@ class PipelineService:
 
                 def read_log():
                     nonlocal offset
+                    if job is None:
+                        return
                     size = log_path.stat().st_size
                     if size <= offset:
                         return
@@ -1581,7 +1725,9 @@ class PipelineService:
                     process.stdin.flush()
                     while process.poll() is None:
                         read_log()
-                        if self._cancelled.wait(.15) or self._closing.is_set():
+                        if cancel.wait(.15) or self._closing.is_set():
+                            if job is None:
+                                raise ValueError("服务已关闭，脑室生成已中断。")
                             raise _Cancelled()
                 except BaseException:
                     if process.poll() is None:
@@ -1600,6 +1746,11 @@ class PipelineService:
                 finally:
                     read_log()
                 if process.returncode != 0:
+                    if job is None:
+                        with log_path.open("rb") as stream:
+                            stream.seek(max(0, log_path.stat().st_size - 4000))
+                            tail = stream.read().decode("utf-8", errors="replace").strip()
+                        raise RuntimeError(f"mri_synthseg 执行失败（退出码 {process.returncode}）。{tail}")
                     raise RuntimeError(f"处理命令失败（退出码 {process.returncode}）。请查看任务日志。")
 
     def _execute(self, job, config):
@@ -2138,7 +2289,7 @@ class PipelineService:
         if "recon_all_clinical" in steps:
             self._stage(job, "recon_all_clinical")
             aseg_brain, cortical_surfaces = self._reconstruct_cortex(job, *tools["recon_all_clinical"], package, reference,
-                                                                   source_kinds, provenance)
+                                                                   source_kinds, provenance, lesion=lesion, manifest=manifest)
         if brain is None:
             if aseg_brain is None:
                 raise ValueError("未生成定稿参考网格上的脑掩膜。")
@@ -2180,7 +2331,8 @@ class PipelineService:
         atomic_json(package / "case.json", manifest)
         load_manifest(package / "case.json")
 
-    def _reconstruct_cortex(self, job, container, scratch, package, reference, source_kinds, provenance):
+    def _reconstruct_cortex(self, job, container, scratch, package, reference, source_kinds, provenance,
+                            *, lesion=None, manifest=None):
         key = next((key for kind in ("acquired", "derived") for key in MODALITY_ORDER
                     if source_kinds.get(key) == kind), None)
         if key is None:
@@ -2204,15 +2356,15 @@ class PipelineService:
                       docker=True)
         output = subjects / job
         aseg = load_reference_volume(output / "mri" / "aseg.mgz")
+        aligned_aseg, ventricles, ventricle_mesh = extract_ventricles_from_aseg(
+            aseg, reference, tumor_mask=lesion.mask if lesion is not None else None,
+        )
         norm = load_reference_volume(output / "mri" / "norm.mgz")
-        labels = np.asarray(aseg.dataobj)
-        if not np.isfinite(labels).all():
-            raise ValueError("FreeSurfer ASEG 含无效标签。")
-        binary = nib.Nifti1Image((labels > 0).astype(np.uint8), aseg.affine)
-        aligned = resample_from_to(binary, (reference.shape, reference.affine), order=0)
+        aligned = nib.Nifti1Image((np.asarray(aligned_aseg.dataobj) > 0).astype(np.uint8), reference.affine)
         aligned.header.set_xyzt_units("mm")
         envelope = package / "envelope"
         envelope.mkdir()
+        nib.save(aligned_aseg, package / ENVELOPE_ASEG_LABELS)
         mask_path = envelope / "aseg-brain-mask.nii.gz"
         nib.save(aligned, mask_path)
         brain = MaskVolume.read(mask_path, "ASEG 脑掩膜", reference=reference)
@@ -2253,6 +2405,14 @@ class PipelineService:
                                             "parameters": {"threads": self.threads},
                                             "parcellations": {side: list(entries.values())
                                                               for side, entries in exported.items()}}
+        if ventricles is not None:
+            fields = write_ventricle_assets(package, ventricles, ventricle_mesh)
+            if manifest is not None:
+                manifest.update(fields)
+            provenance["recon_all_clinical"]["ventricles"] = {
+                "voxels": int(np.count_nonzero(ventricles.mask)), "triangles": int(ventricle_mesh.n_faces),
+                "tumor_excluded": lesion is not None,
+            }
         return brain, surfaces
 
     @staticmethod
@@ -2304,7 +2464,7 @@ class PipelineService:
         return provider is not None and provider.get("kind") in {"tools", "infer", "freesurfer", "sif", "fsl-sif"}
 
     def _run_isolated(self, job, provider, inputs, output, args):
-        name = f"ecoloc-job-{job}-{uuid4().hex}"
+        name = f"ecoloc-job-{job if job is not None else uuid4().hex[:12]}-{uuid4().hex}"
         command = self.runner.isolated_command(provider, name, inputs, output, args)
         try:
             self._run(job, command, docker=True)
@@ -2313,9 +2473,11 @@ class PipelineService:
                 try:
                     self.runner.remove_isolated_job(name)
                 except (ValueError, OSError) as exc:
-                    self._store.update(job, log=f"任务容器清理失败：{exc}")
+                    if job is not None:
+                        self._store.update(job, log=f"任务容器清理失败：{exc}")
             raise
-        self._check()
+        if job is not None:
+            self._check()
 
     def _prepare_dicom(self, provider, scratch, config):
         source = local_path(config["input_path"])

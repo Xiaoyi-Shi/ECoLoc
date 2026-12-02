@@ -623,3 +623,14 @@ class DockerRunner:
         return cls.command(container, [*RECON_CLINICAL_COMMAND[:-2], *cls._apptainer_scratch(directory),
                                        *RECON_CLINICAL_COMMAND[-2:], "-i", remote_input, "-subjid", subject_id,
                                        "-sdir", remote_subjects, "-threads", str(threads)])
+
+    @classmethod
+    def synthseg_command(cls, container, scratch, input_file, output_file, threads):
+        directory, remote_input, remote_output = (
+            cls.mapped_path(container, path) for path in (scratch, input_file, output_file)
+        )
+        if not all((directory, remote_input, remote_output)) or ":" in directory or "," in directory:
+            raise ValueError("FreeSurfer 处理目录无法安全映射到既有容器。")
+        return cls.command(container, [*RECON_CLINICAL_COMMAND[:-2], *cls._apptainer_scratch(directory),
+                                       SUPERSYNTH_IMAGE, "mri_synthseg", "--i", remote_input, "--o", remote_output,
+                                       "--threads", str(threads), "--robust"])

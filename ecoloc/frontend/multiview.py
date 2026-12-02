@@ -724,6 +724,8 @@ class MultiViewController:
             "mv_brush_radius": 4.0,
             "mv_brush_3d": False,
             "mv_brush_clip_brain": True,
+            "mv_scissors_op": "erase_inside",
+            "mv_scissors_shape": "freeform",
             "mv_tumor_available": self.wb.case.reference_image is not None,
             "mv_tumor_can_save": bool(self.wb.case.manifest_path and self.wb.case.manifest_path.is_file()),
             "mv_tumor_has_brain": self.wb.case.brain is not None,
@@ -1438,9 +1440,9 @@ class MultiViewController:
 
     def set_brush_tool(self, tool):
         val = str(tool or "navigate").strip().lower()
-        if val not in ("navigate", "paint", "erase"):
+        if val not in ("navigate", "paint", "erase", "scissors"):
             return
-        if val in ("paint", "erase"):
+        if val in ("paint", "erase", "scissors"):
             try:
                 editor = self._ensure_tumor_editor()
                 self._sync_tumor_status(editor.status())
@@ -1449,13 +1451,72 @@ class MultiViewController:
                 return
         prev = str(self.state.mv_brush_tool or "navigate")
         self.state.mv_brush_tool = val
-        if (prev == "navigate") != (val == "navigate"):
+        prev_2d_brush = prev in ("paint", "erase")
+        next_2d_brush = val in ("paint", "erase")
+        if prev_2d_brush != next_2d_brush:
             self._pane_2d_last.clear()
             panes_2d = [p for p in self.panes if p["mode"] != "3d"]
             if panes_2d:
                 self._render_2d_panes(panes_2d, force=True)
-        labels = {"navigate": "浏览定位模式", "paint": "病灶画笔（补全）", "erase": "病灶橡皮擦（擦除）"}
+        labels = {
+            "navigate": "浏览定位模式（可自由旋转 3D 视角与点击定位）",
+            "paint": "病灶画笔（补全，用于 2D 切面）",
+            "erase": "病灶橡皮擦（擦除，用于 2D 切面）",
+            "scissors": "3D 剪刀（仅用于 3D 视图窗格：左键套索/框选裁剪，按 Esc 切回旋转）",
+        }
         self.state.mv_status = f"已切换至：{labels[val]}。"
+
+    def set_scissors_op(self, op):
+        val = str(op or "erase_inside").strip().lower()
+        if val not in ("erase_inside", "erase_outside"):
+            return
+        self.state.mv_scissors_op = val
+        self.state.mv_status = (
+            "3D 剪刀模式：裁掉框内区域。" if val == "erase_inside" else "3D 剪刀模式：仅保留框内区域（裁掉框外）。"
+        )
+
+    def set_scissors_shape(self, shape):
+        val = str(shape or "freeform").strip().lower()
+        if val not in ("freeform", "rect"):
+            return
+        self.state.mv_scissors_shape = val
+        self.state.mv_status = "3D 剪刀形状：自由套索。" if val == "freeform" else "3D 剪刀形状：矩形框。"
+
+    def tumor_scissors_3d(self, pane_id, polygon_uv, camera, viewport_size):
+        pane = self._pane(pane_id)
+        if pane is None or pane["mode"] != "3d":
+            self.state.mv_status = "3D 剪刀仅支持在 3D 视图窗格中使用。"
+            return
+        if str(self.state.mv_brush_tool or "navigate") != "scissors":
+            return
+        if not isinstance(polygon_uv, (list, tuple)) or len(polygon_uv) < 3:
+            return
+        if not isinstance(camera, dict):
+            self.state.mv_status = "无法获取当前 3D 视图相机参数，请重试。"
+            return
+        op = str(self.state.mv_scissors_op or "erase_inside")
+        try:
+            editor = self._ensure_tumor_editor()
+            before = editor.status()["voxels"]
+            info = editor.apply_scissors_3d(
+                polygon_uv,
+                camera,
+                viewport_size,
+                operation=op,
+            )
+        except (ValueError, OSError) as exc:
+            self.state.mv_status = f"3D 剪刀裁剪失败：{exc}"
+            return
+        removed = before - info["voxels"]
+        self._sync_tumor_status(info)
+        if removed > 0:
+            self._refresh_all_2d_after_tumor_edit()
+            self._schedule_tumor_mesh_sync(delay_s=0.0)
+            self.state.mv_status = (
+                f"3D 剪刀裁剪完成：移除 {removed:,} 体素（当前病灶 {info['volume_ml']:.2f} mL，可 Ctrl+Z 撤销）。"
+            )
+        else:
+            self.state.mv_status = "3D 剪刀框选区域内未命中可裁剪的病灶体素。"
 
     def set_brush_radius(self, radius):
         try:
@@ -1632,6 +1693,7 @@ def build_multiview_ui(wb):
     wb.server.controller.trigger("ecoloc_mv_set_option")(mv.set_pane_option)
     wb.server.controller.trigger("ecoloc_mv_camera_preset")(mv.apply_pane_camera_preset)
     wb.server.controller.trigger("ecoloc_mv_tumor_stroke")(mv.tumor_stroke)
+    wb.server.controller.trigger("ecoloc_mv_tumor_scissors")(mv.tumor_scissors_3d)
     wb.server.controller.trigger("ecoloc_mv_brush_tool")(mv.set_brush_tool)
     wb.server.controller.trigger("ecoloc_mv_brush_step")(mv.step_brush_radius)
     wb.server.controller.trigger("ecoloc_mv_tumor_undo")(mv.tumor_undo)
@@ -1944,10 +2006,123 @@ def build_multiview_ui(wb):
             "      } else if (e.key === ']') {"
             "        e.preventDefault();"
             "        triggerFn('ecoloc_mv_brush_step', [1.0]);"
+            "      } else if (e.key === 's' || e.key === 'S') {"
+            "        if (!e.ctrlKey && !e.metaKey && !e.altKey) {"
+            "          e.preventDefault();"
+            "          triggerFn('ecoloc_mv_brush_tool', ['scissors']);"
+            "        }"
             "      } else if (e.key === 'Escape') {"
             "        triggerFn('ecoloc_mv_brush_tool', ['navigate']);"
             "      }"
             "    });"
+            "  };"
+            "  let mvScissors = null;"
+            "  const mvScissorsRect = (canvas) => {"
+            "    const stage = canvas && canvas.parentElement;"
+            "    const vtkCanvas = stage && stage.querySelector ? stage.querySelector('canvas:not(.mv-3d-scissors-canvas)') : null;"
+            "    return (vtkCanvas || canvas || stage).getBoundingClientRect();"
+            "  };"
+            "  const mvDrawScissors = (s) => {"
+            "    if (!s || !s.ctx || !s.canvas) return;"
+            "    const ctx = s.ctx, cw = s.canvas.width, ch = s.canvas.height;"
+            "    ctx.clearRect(0, 0, cw, ch);"
+            "    const isKeep = s.op === 'erase_outside';"
+            "    ctx.strokeStyle = isKeep ? 'rgba(122, 245, 203, 0.96)' : 'rgba(248, 113, 113, 0.96)';"
+            "    ctx.fillStyle = isKeep ? 'rgba(122, 245, 203, 0.16)' : 'rgba(248, 113, 113, 0.18)';"
+            "    ctx.lineWidth = 2;"
+            "    ctx.setLineDash([6, 4]);"
+            "    ctx.beginPath();"
+            "    if (s.shape === 'rect') {"
+            "      const p0 = s.px[0], p1 = s.px[s.px.length - 1];"
+            "      const x = Math.min(p0[0], p1[0]), y = Math.min(p0[1], p1[1]);"
+            "      const w = Math.abs(p1[0] - p0[0]), h = Math.abs(p1[1] - p0[1]);"
+            "      ctx.rect(x, y, w, h);"
+            "      ctx.fill();"
+            "      ctx.stroke();"
+            "    } else if (s.px.length >= 2) {"
+            "      ctx.moveTo(s.px[0][0], s.px[0][1]);"
+            "      for (let i = 1; i < s.px.length; i++) ctx.lineTo(s.px[i][0], s.px[i][1]);"
+            "      ctx.closePath();"
+            "      ctx.fill();"
+            "      ctx.stroke();"
+            "    }"
+            "    ctx.setLineDash([]);"
+            "  };"
+            "  window.__ecolocMv3DScissorsDown = (e, paneId, refsA, refsB, triggerFn, op, shape) => {"
+            "    if (!e || e.button !== 0) return;"
+            "    const canvas = e.currentTarget;"
+            "    const rect = mvScissorsRect(canvas);"
+            "    if (!rect || !(rect.width > 4 && rect.height > 4)) return;"
+            "    e.preventDefault();"
+            "    const cw = Math.max(1, Math.round(rect.width));"
+            "    const ch = Math.max(1, Math.round(rect.height));"
+            "    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }"
+            "    const x = e.clientX - rect.left;"
+            "    const y = e.clientY - rect.top;"
+            "    const u = x / rect.width;"
+            "    const v = y / rect.height;"
+            "    mvScissors = {"
+            "      id: paneId, canvas, ctx: canvas.getContext('2d'), rect, refsA, refsB,"
+            "      trigger: triggerFn, op: op || 'erase_inside', shape: shape || 'freeform',"
+            "      px: [[x, y]], uv: [[u, v]],"
+            "    };"
+            "    mvDrawScissors(mvScissors);"
+            "    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}"
+            "  };"
+            "  window.__ecolocMv3DScissorsMove = (e, paneId) => {"
+            "    if (!mvScissors || mvScissors.id !== paneId || !e) return;"
+            "    e.preventDefault();"
+            "    const rect = mvScissors.rect;"
+            "    const x = e.clientX - rect.left;"
+            "    const y = e.clientY - rect.top;"
+            "    const u = x / rect.width;"
+            "    const v = y / rect.height;"
+            "    if (mvScissors.shape === 'rect') {"
+            "      mvScissors.px = [mvScissors.px[0], [x, y]];"
+            "      mvScissors.uv = [mvScissors.uv[0], [u, v]];"
+            "    } else {"
+            "      const last = mvScissors.px[mvScissors.px.length - 1];"
+            "      if (Math.hypot(x - last[0], y - last[1]) < 3) return;"
+            "      mvScissors.px.push([x, y]);"
+            "      mvScissors.uv.push([u, v]);"
+            "    }"
+            "    mvDrawScissors(mvScissors);"
+            "  };"
+            "  window.__ecolocMv3DScissorsCancel = (paneId) => {"
+            "    if (!mvScissors || (paneId != null && mvScissors.id !== paneId)) return;"
+            "    if (mvScissors.ctx && mvScissors.canvas) {"
+            "      mvScissors.ctx.clearRect(0, 0, mvScissors.canvas.width, mvScissors.canvas.height);"
+            "    }"
+            "    mvScissors = null;"
+            "  };"
+            "  window.__ecolocMv3DScissorsUp = (e, paneId) => {"
+            "    if (!mvScissors || mvScissors.id !== paneId) return;"
+            "    const s = mvScissors;"
+            "    mvScissors = null;"
+            "    if (s.ctx && s.canvas) s.ctx.clearRect(0, 0, s.canvas.width, s.canvas.height);"
+            "    let poly = null;"
+            "    if (s.shape === 'rect') {"
+            "      if (s.px.length >= 2) {"
+            "        const dx = Math.abs(s.px[1][0] - s.px[0][0]);"
+            "        const dy = Math.abs(s.px[1][1] - s.px[0][1]);"
+            "        if (dx >= 4 && dy >= 4) {"
+            "          const u0 = s.uv[0][0], v0 = s.uv[0][1], u1 = s.uv[1][0], v1 = s.uv[1][1];"
+            "          poly = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];"
+            "        }"
+            "      }"
+            "    } else if (s.uv.length >= 3) {"
+            "      poly = s.uv;"
+            "      if (poly.length > 160) {"
+            "        const step = poly.length / 160;"
+            "        const sampled = [];"
+            "        for (let i = 0; i < 160; i++) sampled.push(poly[Math.floor(i * step)]);"
+            "        poly = sampled;"
+            "      }"
+            "    }"
+            "    if (!poly) return;"
+            "    const cam = mvReadCam(mvGetView(paneId, s.refsA, s.refsB));"
+            "    if (!cam) return;"
+            "    s.trigger('ecoloc_mv_tumor_scissors', [paneId, poly, cam, [s.rect.width, s.rect.height]]);"
             "  };"
             "  const mvOpacityInFlight = {};"
             "  const mvOpacityPending = {};"
@@ -2066,44 +2241,95 @@ def build_multiview_ui(wb):
                             v_bind_class=("mv_brush_tool === 'erase' ? 'active' : ''",),
                             click=(mv.set_brush_tool, "['erase']"),
                         )
-                    with html.Label(classes="mv-brush-radius"):
-                        html.Span("半径")
-                        html.Input(
-                            id="mv-brush-radius-slider",
-                            type="range",
-                            min=0.5,
-                            max=20.0,
-                            step=0.5,
-                            value=("mv_brush_radius",),
-                            input=(mv.set_brush_radius, "[$event.target.value]"),
-                            change=(mv.set_brush_radius, "[$event.target.value]"),
+                        html.Button(
+                            "3D 剪刀",
+                            id="mv-tool-scissors",
+                            type="button",
+                            classes="mv-tool-btn is-scissors",
+                            v_bind_class=("mv_brush_tool === 'scissors' ? 'active' : ''",),
+                            click=(mv.set_brush_tool, "['scissors']"),
+                            title="仅用于 3D 视图窗格：套索或矩形框选裁掉大块病灶掩膜（快捷键 S，按 Esc 切回旋转）",
                         )
-                        html.Span("{{ mv_brush_radius }} mm", classes="mono")
-                    with html.Label(
-                        classes="mv-brush-toggle",
-                        v_bind_class=("mv_brush_3d ? 'active' : ''",),
-                        title="开启后画笔以 3D 球形同时修整相邻切层；关闭则仅修整当前 2D 切层",
+                    with html.Div(classes="mv-brush-subopts", v_show=("mv_brush_tool !== 'scissors'",)):
+                        with html.Label(classes="mv-brush-radius"):
+                            html.Span("半径")
+                            html.Input(
+                                id="mv-brush-radius-slider",
+                                type="range",
+                                min=0.5,
+                                max=20.0,
+                                step=0.5,
+                                value=("mv_brush_radius",),
+                                input=(mv.set_brush_radius, "[$event.target.value]"),
+                                change=(mv.set_brush_radius, "[$event.target.value]"),
+                            )
+                            html.Span("{{ mv_brush_radius }} mm", classes="mono")
+                        with html.Label(
+                            classes="mv-brush-toggle",
+                            v_bind_class=("mv_brush_3d ? 'active' : ''",),
+                            title="开启后画笔以 3D 球形同时修整相邻切层；关闭则仅修整当前 2D 切层",
+                        ):
+                            html.Input(
+                                id="mv-brush-3d-cb",
+                                type="checkbox",
+                                checked=("mv_brush_3d",),
+                                change=(mv.set_brush_3d, "[$event.target.checked]"),
+                            )
+                            html.Span("3D 球形")
+                        with html.Label(
+                            classes="mv-brush-toggle",
+                            v_if=("mv_tumor_has_brain",),
+                            v_bind_class=("mv_brush_clip_brain ? 'active' : ''",),
+                            title="涂抹时限制在脑掩膜内，避免涂出颅外",
+                        ):
+                            html.Input(
+                                id="mv-brush-clip-cb",
+                                type="checkbox",
+                                checked=("mv_brush_clip_brain",),
+                                change=(mv.set_brush_clip_brain, "[$event.target.checked]"),
+                            )
+                            html.Span("限脑内")
+                    with html.Div(
+                        classes="mv-brush-subopts",
+                        id="mv-scissors-opts",
+                        v_show=("mv_brush_tool === 'scissors'",),
                     ):
-                        html.Input(
-                            id="mv-brush-3d-cb",
-                            type="checkbox",
-                            checked=("mv_brush_3d",),
-                            change=(mv.set_brush_3d, "[$event.target.checked]"),
-                        )
-                        html.Span("3D 球形")
-                    with html.Label(
-                        classes="mv-brush-toggle",
-                        v_if=("mv_tumor_has_brain",),
-                        v_bind_class=("mv_brush_clip_brain ? 'active' : ''",),
-                        title="涂抹时限制在脑掩膜内，避免涂出颅外",
-                    ):
-                        html.Input(
-                            id="mv-brush-clip-cb",
-                            type="checkbox",
-                            checked=("mv_brush_clip_brain",),
-                            change=(mv.set_brush_clip_brain, "[$event.target.checked]"),
-                        )
-                        html.Span("限脑内")
+                        with html.Div(classes="mv-tool-seg", raw_attrs=['role="group"', 'aria-label="3D 剪刀操作"']):
+                            html.Button(
+                                "裁掉框内",
+                                id="mv-scissors-op-inside",
+                                type="button",
+                                classes="mv-tool-btn is-erase",
+                                v_bind_class=("mv_scissors_op === 'erase_inside' ? 'active' : ''",),
+                                click=(mv.set_scissors_op, "['erase_inside']"),
+                                title="裁掉框选轮廓内的所有病灶体素",
+                            )
+                            html.Button(
+                                "仅留框内",
+                                id="mv-scissors-op-outside",
+                                type="button",
+                                classes="mv-tool-btn",
+                                v_bind_class=("mv_scissors_op === 'erase_outside' ? 'active' : ''",),
+                                click=(mv.set_scissors_op, "['erase_outside']"),
+                                title="仅保留框选轮廓内的病灶体素，一键裁掉外部杂块",
+                            )
+                        with html.Div(classes="mv-tool-seg", raw_attrs=['role="group"', 'aria-label="3D 剪刀形状"']):
+                            html.Button(
+                                "自由套索",
+                                id="mv-scissors-shape-freeform",
+                                type="button",
+                                classes="mv-tool-btn",
+                                v_bind_class=("mv_scissors_shape === 'freeform' ? 'active' : ''",),
+                                click=(mv.set_scissors_shape, "['freeform']"),
+                            )
+                            html.Button(
+                                "矩形框",
+                                id="mv-scissors-shape-rect",
+                                type="button",
+                                classes="mv-tool-btn",
+                                v_bind_class=("mv_scissors_shape === 'rect' ? 'active' : ''",),
+                                click=(mv.set_scissors_shape, "['rect']"),
+                            )
 
                 with html.Div(classes="mv-brush-group"):
                     html.Button(
@@ -2429,6 +2655,22 @@ def build_multiview_ui(wb):
                                 EndAnimation=f"window.__ecolocMvSync3DCameras({pid}, trame.refs, $refs, mv_panes)",
                                 click=(mv.click_3d, f"[{pid}, $event]"),
                             )
+                            html.Canvas(
+                                classes="mv-3d-scissors-canvas",
+                                v_show=("mv_brush_tool === 'scissors'",),
+                                raw_attrs=[
+                                    f'@pointerdown.stop="window.__ecolocMv3DScissorsDown($event, {pid}, trame.refs, $refs, trigger, mv_scissors_op, mv_scissors_shape)"',
+                                    f'@pointermove.stop="window.__ecolocMv3DScissorsMove($event, {pid})"',
+                                    f'@pointerup.stop="window.__ecolocMv3DScissorsUp($event, {pid})"',
+                                    f'@pointercancel.stop="window.__ecolocMv3DScissorsCancel({pid})"',
+                                    '@contextmenu.prevent',
+                                ],
+                            )
+                            html.Span(
+                                "{{ mv_scissors_op === 'erase_outside' ? '✂ 3D 剪刀 · 仅留框内（左键框选 · Esc 旋转）' : '✂ 3D 剪刀 · 裁掉框内（左键框选 · Esc 旋转）' }}",
+                                classes="mv-scissors-hud",
+                                v_show=("mv_brush_tool === 'scissors'",),
+                            )
                             html.Span(
                                 f"{{{{ mv_pane_cursor_{pid} }}}}",
                                 classes="mv-pane-hud mono",
@@ -2437,7 +2679,7 @@ def build_multiview_ui(wb):
                             classes="mv-pane-body mv-stage-2d",
                             v_show=(f"mv_pane_mode_{pid} !== '3d'",),
                             v_bind_class=(
-                                f"(mv_brush_tool !== 'navigate' && ({pane_expr}.space || 'native_space') === 'native_space') ? 'is-brushing' : ''",
+                                f"((mv_brush_tool === 'paint' || mv_brush_tool === 'erase') && ({pane_expr}.space || 'native_space') === 'native_space') ? 'is-brushing' : ''",
                             ),
                             raw_attrs=[
                                 f'@pointerdown="window.__ecolocMv2DPointerDown($event, {pid}, trigger, mv_brush_tool, mv_brush_radius, mv_pane_ext_w_{pid}, mv_pane_ext_h_{pid}, {pane_expr}.space || \'native_space\')"',

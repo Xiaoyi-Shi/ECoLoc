@@ -1,5 +1,7 @@
 """Local ECoG electrode localization and review."""
 
+__version__ = "a1.0.0"
+
 import os
 from pathlib import Path
 import sys

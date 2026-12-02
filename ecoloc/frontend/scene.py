@@ -15,6 +15,8 @@ PLACEMENT_SURFACE_COLOR = "#38bdf8"
 PLACEMENT_SURFACE_OPACITY = .18
 TUMOR_COLOR = "#ef4444"
 TUMOR_OPACITY = .88
+VENTRICLE_COLOR = "#60a5fa"
+VENTRICLE_OPACITY = .65
 T1_SURFACE_COLOR = "#e5dfd5"
 T1_SURFACE_OPACITY = .95
 VASCULAR_SURFACE_COLOR = "#ec4899"
@@ -196,6 +198,8 @@ def layer_style(layer, synthetic=False):
         return PLACEMENT_SURFACE_COLOR, (layer.opacity if synthetic else PLACEMENT_SURFACE_OPACITY)
     if layer.layer_id in ("tumor", "tumor_surface"):
         return TUMOR_COLOR, TUMOR_OPACITY
+    if layer.layer_id in ("ventricles", "ventricles_surface"):
+        return VENTRICLE_COLOR, VENTRICLE_OPACITY
     return layer.color, layer.opacity
 
 

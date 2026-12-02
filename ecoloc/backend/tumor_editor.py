@@ -37,6 +37,83 @@ def _bbox(low, high):
     return tuple(slice(int(start), int(stop)) for start, stop in zip(low, high))
 
 
+def _finite_array(value, message):
+    try:
+        array = np.asarray(value, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not np.isfinite(array).all():
+        raise ValueError(message)
+    return array
+
+
+def _scissors_camera(camera):
+    if not isinstance(camera, dict):
+        raise ValueError("三维剪刀相机参数须为字典")
+    vectors = []
+    for key in ("position", "focalPoint", "viewUp"):
+        message = f"相机 {key} 须为有限的三维向量"
+        vector = _finite_array(camera.get(key), message)
+        if vector.shape != (3,):
+            raise ValueError(message)
+        vectors.append(vector)
+    position, focal_point, view_up = vectors
+    forward = focal_point - position
+    forward_length = np.hypot.reduce(forward)
+    up_length = np.hypot.reduce(view_up)
+    if not np.isfinite(forward_length) or not forward_length:
+        raise ValueError("相机位置与焦点须定义有效的观察方向")
+    if not np.isfinite(up_length) or not up_length:
+        raise ValueError("相机 viewUp 须定义有效的向上方向")
+    forward /= forward_length
+    right = np.cross(forward, view_up / up_length)
+    right_length = np.linalg.norm(right)
+    if right_length <= np.finfo(float).eps:
+        raise ValueError("相机 viewUp 不可与观察方向共线")
+    right /= right_length
+    up = np.cross(right, forward)
+    up /= np.linalg.norm(up)
+
+    parallel = camera.get("parallelProjection", True)
+    if not isinstance(parallel, (bool, np.bool_)):
+        raise ValueError("相机 parallelProjection 须为布尔值")
+    if parallel:
+        message = "相机 parallelScale 须为有限正数"
+        scale = _finite_array(camera.get("parallelScale"), message)
+        if scale.ndim != 0 or scale <= 0:
+            raise ValueError(message)
+    else:
+        message = "相机 viewAngle 须大于 0 度且小于 180 度"
+        angle = _finite_array(camera.get("viewAngle", 30.0), message)
+        if angle.ndim != 0 or not 0 < angle < 180:
+            raise ValueError(message)
+        scale = np.tan(np.deg2rad(angle) / 2)
+    return position, np.stack((right, up, forward)), parallel, float(scale)
+
+
+def _polygon_contains(polygon, u, v):
+    u_min, v_min = polygon.min(axis=0)
+    u_max, v_max = polygon.max(axis=0)
+    bounded = (u_min <= u) & (u <= u_max) & (v_min <= v) & (v <= v_max)
+    inside = np.zeros_like(bounded)
+    if not bounded.any():
+        return inside
+
+    u, v = u[bounded], v[bounded]
+    crossings = np.zeros(len(u), dtype=bool)
+    boundary = np.zeros_like(crossings)
+    for (u0, v0), (u1, v1) in zip(polygon, np.roll(polygon, -1, axis=0)):
+        if v0 == v1:
+            boundary |= (v == v0) & (min(u0, u1) <= u) & (u <= max(u0, u1))
+        else:
+            intersection = u0 + (v - v0) * ((u1 - u0) / (v1 - v0))
+            # Count shared vertices once for parity, and include points on polygon edges.
+            crossings ^= ((v0 > v) != (v1 > v)) & (u < intersection)
+            boundary |= (u == intersection) & (min(v0, v1) <= v) & (v <= max(v0, v1))
+    inside[bounded] = crossings | boundary
+    return inside
+
+
 def _changed_bounds(changed):
     low, high = [], []
     for axis in range(3):
@@ -334,6 +411,56 @@ class TumorMaskEditor:
                 np.logical_not(region, out=region)
                 region &= current
             return self._record(bounds, region)
+
+    def apply_scissors_3d(self, polygon_uv, camera, viewport_size, *, operation: str = "erase_inside") -> dict:
+        """Erase active voxel centers using a polygon in top-left-origin viewport coordinates."""
+        if not isinstance(operation, str) or operation not in ("erase_inside", "erase_outside"):
+            raise ValueError("三维剪刀模式须为 erase_inside 或 erase_outside")
+        message = "三维剪刀多边形须包含至少三个不同的有限二维点"
+        polygon = _finite_array(polygon_uv, message)
+        if polygon.ndim != 2 or polygon.shape[1] != 2 or len(np.unique(polygon, axis=0)) < 3:
+            raise ValueError(message)
+        message = "三维视口宽度与高度须为有限正数"
+        size = _finite_array(viewport_size, message)
+        if size.shape != (2,) or (size <= 0).any():
+            raise ValueError(message)
+        width, height = map(float, size)
+        aspect = width / height
+        if not np.isfinite(aspect) or aspect <= 0:
+            raise ValueError("三维视口宽高比须为有限正数")
+        position, basis, parallel, scale = _scissors_camera(camera)
+
+        # Compute signed area relative to a vertex to avoid cancellation for small polygons.
+        u, v = (polygon - polygon[0]).T
+        area_twice = np.sum(u[:-1] * v[1:] - v[:-1] * u[1:])
+        with self._lock:
+            if not self._voxels or area_twice == 0:
+                return self.status()
+            low, high = active_bounds(self._canonical)
+            bounds = _bbox(low, high)
+            current = self._canonical[bounds]
+            local_ijk = np.argwhere(current)
+            affine = self._geometry.affine
+            world = (local_ijk + low) @ affine[:3, :3].T + affine[:3, 3]
+            x, y, z = ((world - position) @ basis.T).T
+            valid = slice(None)
+            half_h = scale
+            if not parallel:
+                valid = z > 1e-3
+                x, y = x[valid], y[valid]
+                half_h = z[valid] * scale
+            half_w = half_h * aspect
+            u = 0.5 + 0.5 * (x / half_w)
+            v = 0.5 - 0.5 * (y / half_h)
+            inside = np.zeros(len(local_ijk), dtype=bool)
+            inside[valid] = _polygon_contains(polygon, u, v)
+            remove = inside if operation == "erase_inside" else ~inside
+            if not remove.any():
+                return self.status()
+
+            candidate = current.copy(order="F")
+            candidate[tuple(local_ijk[remove].T)] = False
+            return self._record(bounds, candidate)
 
     def fill_holes(self, *, plane_label: str | None = None, anchor_ras=None, fill_3d: bool = True) -> dict:
         with self._lock:
